@@ -423,7 +423,7 @@ async def generate(project_id: str, body: Revision, db: DbSession, user: Current
     from api.services.tenders.assets import load_invitation_text
     from api.services.tenders.classic_company import authorize_company_bidder
     from api.services.tenders.library_scope import use_company_base
-    from api.services.tenders.records import _prepare_and_generate
+    from api.services.tenders.records import prepare_and_generate
 
     owner = int(user.id)
     current = store.get(owner, project_id, body.revision)
@@ -442,9 +442,9 @@ async def generate(project_id: str, body: Revision, db: DbSession, user: Current
     if brief.bidderCompanyId:
         base = await authorize_company_bidder(db, user, brief)
         with use_company_base(base):
-            generated, _ = await _prepare_and_generate(db, brief, **options)
+            generated, _ = await prepare_and_generate(db, brief, **options)
     else:
-        generated, _ = await _prepare_and_generate(db, brief, **options)
+        generated, _ = await prepare_and_generate(db, brief, **options)
     if not generated.get("techDocxFile"):
         raise store.invalid("技术标 Word 草稿生成失败，请核对项目及章节后重试")
     current["output"] = {

@@ -6,18 +6,18 @@
 """
 
 from __future__ import annotations
+
 import json
 import re
-import httpx
-from fastapi import APIRouter, File, Form, Query, UploadFile
+from typing import Annotated
 from urllib.parse import quote
 
+import httpx
+from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 
 from api.deps import AdminUser, CurrentUser, DbSession
-from api.services.menus import user_is_admin
 from api.schemas.knowledge import (
-    UpdateExpiryRequest,
     AttachDocumentRequest,
     CreateBaseRequest,
     QdrantApplyRequest,
@@ -26,6 +26,7 @@ from api.schemas.knowledge import (
     SearchRequest,
     TextDocumentRequest,
     UpdateBaseRequest,
+    UpdateExpiryRequest,
     UrlDocumentRequest,
 )
 from api.services.knowledge import access as kb_access
@@ -35,6 +36,7 @@ from api.services.knowledge.ingest import (
     delete_document,
     download_document,
     ensure_upload_allowed,
+    finalize_replacements,
     find_duplicate_documents,
     get_document_preview,
     ingest_text,
@@ -45,9 +47,14 @@ from api.services.knowledge.ingest import (
     search_chunks,
     unlink_base_storage,
 )
-from api.services.knowledge.queue import cancel_ingest_task, list_ingest_tasks
-from api.services.knowledge.review import list_document_reviews, reindex_approved_documents, review_document
 from api.services.knowledge.qdrant_store import get_qdrant_store
+from api.services.knowledge.queue import cancel_ingest_task, list_ingest_tasks
+from api.services.knowledge.review import (
+    list_document_reviews,
+    reindex_approved_documents,
+    review_document,
+)
+from api.services.menus import user_is_admin
 from common.errors import AppError, ErrorCode
 from common.response import ok
 
@@ -71,7 +78,9 @@ def _parse_tags(raw: str | None, *, default: list[str]) -> list[str]:
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise AppError(ErrorCode.VALIDATION, "tags 必须是 JSON 数组或逗号分隔", status_code=422) from exc
+            raise AppError(
+                ErrorCode.VALIDATION, "tags 必须是 JSON 数组或逗号分隔", status_code=422
+            ) from exc
         if not isinstance(data, list):
             raise AppError(ErrorCode.VALIDATION, "tags 必须是 JSON 数组或逗号分隔", status_code=422)
         return [str(x).strip() for x in data if str(x).strip()]
@@ -256,13 +265,26 @@ async def documents_check_duplicate(
     return ok({"duplicates": dupes, "exists": bool(dupes)})
 
 
+async def _upload_response(
+    db: DbSession, base_id: str, item: dict, candidates: list[dict]
+) -> dict:
+    """文件、文本、网页都在新版提交后再完成覆盖，并保留原有的响应字段。"""
+    replaced = await finalize_replacements(
+        db, base_public_id=base_id, candidates=candidates, item=item
+    )
+    items = await list_documents(db, base_public_id=base_id)
+    data = {"item": item, "items": items, "replaced": replaced}
+    return {"code": 0, "msg": "ok", "data": data, **data}
+
+
 @router.post("/documents/upload")
 async def documents_upload(
     db: DbSession,
     user: CurrentUser,
-    file: UploadFile = File(
-        ..., description="原文件：pdf / doc / docx / xlsx / pptx / 图片 / txt / md / csv",
-    ),
+    file: Annotated[
+        UploadFile,
+        File(description="原文件：pdf / doc / docx / xlsx / pptx / 图片 / txt / md / csv"),
+    ],
     baseId: str = Form(..., min_length=1, max_length=32),
     name: str | None = Form(None, max_length=255),
     tags: str | None = Form(None, description="JSON 数组或逗号分隔"),
@@ -274,7 +296,7 @@ async def documents_upload(
     filename = file.filename or "upload.bin"
     display_name = (name or "").strip() or filename
     force_bool = _parse_bool_form(force) or False
-    replaced = await ensure_upload_allowed(
+    candidates = await ensure_upload_allowed(
         db,
         base_public_id=baseId,
         name=display_name,
@@ -291,15 +313,7 @@ async def documents_upload(
         parent_id=parentId,
         as_attachment=_parse_bool_form(asAttachment),
     )
-    items = await list_documents(db, base_public_id=baseId)
-    return {
-        "code": 0,
-        "msg": "ok",
-        "data": {"item": item, "items": items, "replaced": replaced},
-        "item": item,
-        "items": items,
-        "replaced": replaced,
-    }
+    return await _upload_response(db, baseId, item, candidates)
 
 
 @router.post("/documents/from-text")
@@ -309,7 +323,7 @@ async def documents_from_text(
     user: CurrentUser,
 ) -> dict:
     await kb_access.require_base(db, user, body.baseId, kb_access.PERM_MANAGE)
-    replaced = await ensure_upload_allowed(
+    candidates = await ensure_upload_allowed(
         db,
         base_public_id=body.baseId,
         name=body.title,
@@ -326,15 +340,7 @@ async def documents_from_text(
         uploader=body.uploader or user.display_name or user.username,
         created_by=user.id,
     )
-    items = await list_documents(db, base_public_id=body.baseId)
-    return {
-        "code": 0,
-        "msg": "ok",
-        "data": {"item": item, "items": items, "replaced": replaced},
-        "item": item,
-        "items": items,
-        "replaced": replaced,
-    }
+    return await _upload_response(db, body.baseId, item, candidates)
 
 
 @router.post("/documents/from-url")
@@ -346,7 +352,7 @@ async def documents_from_url(
     await kb_access.require_base(db, user, body.baseId, kb_access.PERM_MANAGE)
     url = body.url.strip()
     title = (body.title or url).strip()
-    replaced = await ensure_upload_allowed(
+    candidates = await ensure_upload_allowed(
         db,
         base_public_id=body.baseId,
         name=title,
@@ -376,15 +382,7 @@ async def documents_from_url(
         uploader=body.uploader or user.display_name or user.username,
         created_by=user.id,
     )
-    items = await list_documents(db, base_public_id=body.baseId)
-    return {
-        "code": 0,
-        "msg": "ok",
-        "data": {"item": item, "items": items, "replaced": replaced},
-        "item": item,
-        "items": items,
-        "replaced": replaced,
-    }
+    return await _upload_response(db, body.baseId, item, candidates)
 
 
 @router.post("/search")
@@ -565,7 +563,9 @@ async def documents_delete(
 
 
 @router.patch("/documents/{public_id}/expiry")
-async def documents_update_expiry(public_id: str, body: UpdateExpiryRequest, db: DbSession, user: CurrentUser) -> dict:
+async def documents_update_expiry(
+    public_id: str, body: UpdateExpiryRequest, db: DbSession, user: CurrentUser
+) -> dict:
     from api.services.knowledge.ingest import _get_doc_in_base, to_kb_item
     base = await kb_access.require_base(db, user, body.baseId, kb_access.PERM_MANAGE)
     doc = await _get_doc_in_base(db, base_id=base.id, public_id=public_id)

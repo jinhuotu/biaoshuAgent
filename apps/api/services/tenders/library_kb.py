@@ -7,6 +7,7 @@ import logging
 import re
 import shutil
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from sqlalchemy import select
@@ -40,15 +41,18 @@ from api.services.tenders.performance import (
 )
 from api.services.tenders.match import find_catalog_item, same_library_material
 from api.services.tenders.library_scope import current_company_base
-from api.services.tenders.placeholders import DEFAULT_SLOTS, TECH_DRAWING_KEY, collect_slots
+from api.services.tenders.material_catalog import collect_slots
+from api.services.tenders.material_identity import material_key
+from api.services.tenders.material_slots import DEFAULT_SLOTS, TECH_DRAWING_KEY
 from api.services.tenders.schema import PerformanceLine, PlaceholderItem
-from api.services.tenders.slots import (
-    _KEY_RE,
-    _MAX_BYTES,
-    _MAX_FILES_PER_SLOT,
+from api.services.tenders.slot_files import (
+    KEY_RE as _KEY_RE,
+    MAX_BYTES as _MAX_BYTES,
+    MAX_FILES_PER_SLOT as _MAX_FILES_PER_SLOT,
     clear_slot,
     drawing_slot_status,
     list_slot_files,
+    sanitize_slot_key,
     slots_root,
 )
 from common.errors import AppError, ErrorCode
@@ -407,7 +411,6 @@ def _copy_file_as_child(
     ext = src.suffix.lower().lstrip(".") or "bin"
     # Store scans at the same per-key location used by direct slot uploads;
     # the DB retains the canonical path for ownership checks and deletion.
-    from api.services.tenders.slots import sanitize_slot_key
     key = key_from_tags(parent.tags)
     rel_key = (f"tender-assets/slots/{sanitize_slot_key(key)}/{public_id}.{ext}"
                if key else f"knowledge/{base.public_id}/{public_id}.{ext}")
@@ -1159,7 +1162,6 @@ async def persist_parsed_materials(
 ) -> list[PlaceholderItem]:
     """Compatibility entry point: normalize recognition in memory, never seed parents."""
     from api.services.tenders.material_identity import standard_material_key
-    from api.services.tenders.material_intents import material_key
 
     del created_by
     dismissed = await dismissed_library_keys(db)
@@ -1246,7 +1248,11 @@ async def list_slots_status_kb(
 async def resolve_attachments(
     db: AsyncSession,
     slots: list[PlaceholderItem],
+    *,
+    local_files: Callable[[str], list[Path]] | None = None,
 ) -> dict[str, list[Path]]:
+    """优先按企业资料和来源匹配。仅未绑定企业库时才允许读取本地附件。"""
+    read_local = list_slot_files if local_files is None else local_files
     try:
         base = await read_library_base(db)
         docs = await _list_docs(db, base.id)
@@ -1330,7 +1336,7 @@ async def resolve_attachments(
                             paths.append(path)
                             methods[key] = '标题别名'
         if not paths and current_company_base() is None and _KEY_RE.match(key) and not groups:
-            paths = list_slot_files(key)
+            paths = read_local(key)
             requested_sources = material_sources(item.title + ' ' + item.hint)
             if requested_sources:
                 paths = [path for path in paths if material_sources(path.stem)
@@ -1378,7 +1384,6 @@ async def resolve_attachments(
         if not key or out.get(key):
             continue
         title = re.sub(r"\s+", "", item.title or "")
-        from api.services.tenders.match import find_catalog_item
         borrowed=[]
         for candidate,files in by_title.items():
             source_item = PlaceholderItem(key='', title=candidate)
@@ -1609,7 +1614,6 @@ async def save_library_file(
 
     public_id = short_id(12)
     ext = suffix.lstrip(".")
-    from api.services.tenders.slots import sanitize_slot_key
     rel_key = f"tender-assets/slots/{sanitize_slot_key(key)}/{public_id}.{ext}"
     dest = resolve_storage_path(rel_key)
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -3,8 +3,9 @@
 全程不调用大模型或任何外部 API。
 """
 
+from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -12,19 +13,26 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from api.deps import CurrentUser, DbSession, user_is_admin
+from api.services.bidgen import fusion_drafts, task_bridge, task_snapshot
 from api.services.bidgen.archive import ArchiveError
 from api.services.bidgen.corpus import CORPUS_SUFFIXES
+from api.services.bidgen.fusion import FusionInput, digest
+from api.services.bidgen.fusion import prepare as prepare_fusion
+from api.services.bidgen.fusion_proofs import store_drawing
 from api.services.bidgen.library import match_profile_from_library
 from api.services.bidgen.profile import CERT_CATEGORIES, check_certificates
-from api.services.bidgen import task_bridge
 from api.services.bidgen.service import (
-    ALLOWED_UPLOAD_SUFFIXES, UNSUPPORTED_UPLOAD_MESSAGE, BidGenService, TaskNotFound,
+    ALLOWED_UPLOAD_SUFFIXES,
+    FUSION_PARSER_VERSION,
+    UNSUPPORTED_UPLOAD_MESSAGE,
+    BidGenService,
+    TaskNotFound,
 )
 from api.services.knowledge.access import require_tender_lib_read
 from api.services.menus import can_access_menu
 from common.config import get_settings
-from common.response import ok
 from common.errors import AppError
+from common.response import ok
 
 router = APIRouter(prefix="/bid-gen", tags=["bid-gen"])
 
@@ -83,10 +91,10 @@ async def _guarded(function, *args):
 
 
 @router.get("/tasks")
-async def list_tasks(user: CurrentUser, db: DbSession):
+async def list_tasks(user: CurrentUser, db: DbSession, fusion: bool = False):
     service = _service(user)
     await task_bridge.lock_owner(db, user.id)
-    tasks = await _guarded(service.list_tasks)
+    tasks = await _guarded(service.list_tasks, fusion)
     # 既有新版生成记录在打开生成页时补登记，不要求重新生成标书。
     for task in tasks:
         await task_bridge.lock_owner(db, user.id)
@@ -95,12 +103,14 @@ async def list_tasks(user: CurrentUser, db: DbSession):
             detail = await _guarded(service.get_task, task["id"])
             await task_bridge.register_result(db, service, detail, user)
             row = await task_bridge.find_record(db, task["id"])
+        if fusion and row is not None:
+            task.update(status="generated", updatedAt=task_bridge.source_of(row)["generatedAt"])
         task.update(task_bridge.with_workflow({}, row))
     return ok(tasks)
 
 
 @router.post("/tasks")
-async def create_task(user: CurrentUser, file: UploadFile = File(...)):
+async def create_task(user: CurrentUser, file: UploadFile = File(...), fusion: bool = False):
     """上传招标文件压缩包（支持压缩包套压缩包）并立即解析。"""
     service = _service(user)
     file_name = file.filename or "招标文件.zip"
@@ -126,7 +136,7 @@ async def create_task(user: CurrentUser, file: UploadFile = File(...)):
         temporary.unlink(missing_ok=True)
         raise HTTPException(422, "上传的文件为空")
     try:
-        return ok(await _guarded(service.create_task, file_name, temporary))
+        return ok(await _guarded(service.create_task, file_name, temporary, fusion))
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -187,6 +197,14 @@ async def get_task(task_id: str, user: CurrentUser, db: DbSession):
     service = _service(user)
     await task_bridge.lock_owner(db, user.id)
     task = await _guarded(service.get_task, task_id)
+    if task.get("mode") == "fusion":
+        row = await task_bridge.find_record(db, task_id)
+        if row is not None:
+            snapshot = (await _guarded(task_bridge.read_snapshot, row))["task"]
+            # Reopen the current parse with the latest committed output, never rewrite approval snapshots.
+            task = {**snapshot, "tender": task["tender"], "tree": task["tree"]}
+        task["internalDraft"] = await _guarded(fusion_drafts.latest, service._folder(task_id))
+        return ok(task_bridge.with_workflow(task, row))
     return ok(await task_bridge.register_result(db, service, task, user))
 
 
@@ -213,6 +231,8 @@ async def generate(task_id: str, body: GenerateRequest, user: CurrentUser, db: D
     await _guarded(service.get_task, task_id)
     if not user_is_admin(user):
         await require_tender_lib_read(db, user)
+    if service._load(task_id).get("mode") == "fusion":
+        raise HTTPException(422, "本任务必须在融合入口核对原模板后生成")
     # 可从解析页直接生成；即使没有打开资料页，也应匹配最新资料库附件。
     await match_profile_from_library(service.profiles, db)
     row = await task_bridge.find_record(db, task_id, lock=True)
@@ -227,6 +247,94 @@ async def generate(task_id: str, body: GenerateRequest, user: CurrentUser, db: D
         raise HTTPException(503, "文件已生成，但工作任务登记失败；请重新打开该任务重试登记") from exc
 
 
+async def _fusion_task(task_id, body, user, db, *, generate, preview=False):
+    from api.services.tenders.records import prepare_and_generate
+
+    service = _service(user)
+    if not user_is_admin(user):
+        await require_tender_lib_read(db, user)
+    await task_bridge.lock_owner(db, user.id)
+    task = await _guarded(service.get_task, task_id)
+    state = await _guarded(service._load, task_id)
+    if state.get("mode") == "fusion" and state.get("parserVersion") != FUSION_PARSER_VERSION:
+        raise HTTPException(422, task["tender"]["warnings"][-1])
+    row = await task_bridge.find_record(db, task_id, lock=True)
+    task_bridge.assert_editable(row)
+    with TemporaryDirectory(dir=service._folder(task_id)) as folder:
+        stage = Path(folder)
+        manifest, batch, brief = await _guarded(prepare_fusion, service, state, body, stage, user.id)
+        previous = task_bridge.source_of(row).get("snapshot", "") if row is not None else ""
+        manifest["token"] = digest((previous + manifest["token"]).encode())
+        if not generate:
+            return ok(manifest)
+        if preview:
+            await _guarded(fusion_drafts.prepare_preview, batch, manifest)
+        elif manifest["issues"]:
+            raise HTTPException(422, "\n".join(manifest["issues"]))
+        elif body.confirmation != manifest["token"]:
+            raise HTTPException(409, "模板、填报信息或证件已变化，请重新核对并确认")
+        try:
+            generated, _ = await prepare_and_generate(
+                db, brief, material_owner_id=user.id, confirmed_batch=batch
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        files = generated["files"]
+        if preview:
+            draft = await _guarded(fusion_drafts.publish, service._folder(task_id), stage, files, manifest)
+            return ok(dict(draft=draft, manifest={**manifest, "token": ""}))
+        checksums = [task_snapshot.file_digest(stage / f["name"]) for f in files]
+        task.update(status="generated", selection={k: getattr(body, k) for k in ("packageNo","signDate","lotCodes")},
+                    fusionInput=body.model_dump(exclude={"confirmation"}), fusionManifest=manifest,
+                    result=dict(files=files, generatedAt=datetime.now(UTC).isoformat(),
+                                contentDigest=digest("".join(checksums).encode())))
+        return ok(await task_bridge.register_result(db, service, task, user, row=row, staged=stage, confirmed_brief=brief))
+
+
+@router.post("/tasks/{task_id}/fusion/preflight")
+async def fusion_preflight(task_id: str, body: FusionInput, user: CurrentUser, db: DbSession):
+    return await _fusion_task(task_id, body, user, db, generate=False)
+
+
+@router.post("/tasks/{task_id}/fusion/drafts")
+async def fusion_draft(task_id: str, body: FusionInput, user: CurrentUser, db: DbSession):
+    return await _fusion_task(task_id, body, user, db, generate=True, preview=True)
+
+
+async def _fusion_folder(task_id, user, db):
+    service = _service(user)
+    if not user_is_admin(user):
+        await require_tender_lib_read(db, user)
+    state = await _guarded(service._load, task_id)
+    if state.get("mode") != "fusion":
+        raise HTTPException(404, "未找到融合任务")
+    return service._folder(task_id)
+
+
+@router.get("/tasks/{task_id}/fusion/drafts/{version}/files/{name}")
+async def fusion_draft_file(task_id: str, version: str, name: str, user: CurrentUser, db: DbSession):
+    folder = await _fusion_folder(task_id, user, db)
+    path = await _guarded(fusion_drafts.read_file, folder, version, name)
+    return FileResponse(path, filename=name, media_type=_MEDIA_TYPES[".docx"],
+                        headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/tasks/{task_id}/fusion/drawings/{kind}")
+async def fusion_drawing(task_id: str, kind: str, user: CurrentUser, db: DbSession, file: UploadFile = File(...)):
+    await task_bridge.lock_owner(db, user.id)
+    folder = await _fusion_folder(task_id, user, db)
+    task_bridge.assert_editable(await task_bridge.find_record(db, task_id, lock=True))
+    data = await file.read(CERTIFICATE_MAX_BYTES + 1)
+    if len(data) > CERTIFICATE_MAX_BYTES:
+        raise HTTPException(413, "图纸大小不能超过 20 MB")
+    return ok(dict(id=await _guarded(store_drawing, folder, kind, data)))
+
+
+@router.post("/tasks/{task_id}/fusion/generate")
+async def fusion_generate(task_id: str, body: FusionInput, user: CurrentUser, db: DbSession):
+    return await _fusion_task(task_id, body, user, db, generate=True)
+
+
 @router.post("/tasks/{task_id}/confirm")
 async def confirm_task(task_id: str, body: ConfirmVersionRequest, user: CurrentUser, db: DbSession):
     await task_bridge.lock_owner(db, user.id)
@@ -236,13 +344,13 @@ async def confirm_task(task_id: str, body: ConfirmVersionRequest, user: CurrentU
         raise HTTPException(404, "工作任务尚未登记，请重新打开任务")
     task_bridge.assert_editable(row)
     source = task_bridge.source_of(row)
-    if (body.generated_at != source.get("generatedAt")
-            or body.content_digest != source.get("contentDigest", "")):
+    if not task_snapshot.same_version(source, body.model_dump(by_alias=True)):
         raise HTTPException(409, "标书版本已更新，请重新打开任务，检查最新版本后再确认")
     task_bridge.confirm_version(row)
     await db.commit()
-    from api.services.tenders.records import _record_to_dict
-    return ok(_record_to_dict(row))
+    from api.services.tenders.records import record_to_dict
+
+    return ok(record_to_dict(row))
 
 
 async def _review_record(db, user, record_id: str):

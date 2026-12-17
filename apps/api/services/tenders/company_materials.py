@@ -340,7 +340,7 @@ async def scoped_library_media(db, brief, media):
                 parent=by_id.get(getattr(doc,'parent_id',''))
                 source_key=(key_from_tags(parent.tags) if parent is not None else '') or key_from_tags(doc.tags)
                 if source_key and source_key!=key:
-                    from api.services.tenders.placeholders import DEFAULT_SLOTS
+                    from api.services.tenders.material_slots import DEFAULT_SLOTS
                     from api.services.tenders.match import find_catalog_item
                     target=next((s for s in [*DEFAULT_SLOTS, *brief.extraPlaceholders] if s.key==key),None)
                     source_title=getattr(parent,'name','') if parent is not None else getattr(doc,'name','')

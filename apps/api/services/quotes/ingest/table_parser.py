@@ -5,7 +5,7 @@ import io
 from pathlib import Path
 from typing import Any
 
-from api.services.tenders.tables import quote_role
+from api.services.document_rules.quote_headers import quote_role
 
 from .types import LineCandidate, decimal
 

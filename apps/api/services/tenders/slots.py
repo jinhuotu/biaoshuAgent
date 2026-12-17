@@ -6,72 +6,36 @@ import re
 import shutil
 from pathlib import Path
 
+from api.services.tenders import slot_files
 from api.services.tenders.assets import tender_assets_dir
-from api.services.tenders.placeholders import DEFAULT_SLOTS, TECH_DRAWING_SLOT, collect_slots
+from api.services.tenders.material_catalog import collect_slots
+from api.services.tenders.material_slots import CRITICAL_SLOT_KEYS, DEFAULT_SLOTS, TECH_DRAWING_SLOT
 from api.services.tenders.schema import PlaceholderItem
+from api.services.tenders.slot_files import sanitize_slot_key
 from common.errors import AppError, ErrorCode
 
-_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
-_DRAWING_ID_RE = re.compile(r"^[a-f0-9]{10,16}$", re.I)
-_ALLOWED_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
-_MAX_BYTES = 40 * 1024 * 1024
-_MAX_FILES_PER_SLOT = 30
+_KEY_RE = slot_files.KEY_RE
+_DRAWING_ID_RE = slot_files.DRAWING_ID_RE
+_ALLOWED_EXT = slot_files.ALLOWED_EXT
+_MAX_BYTES = slot_files.MAX_BYTES
+_MAX_FILES_PER_SLOT = slot_files.MAX_FILES_PER_SLOT
 
 
-def sanitize_slot_key(key: str) -> str:
-    raw = (key or "").strip()
-    if not _KEY_RE.match(raw):
-        raise AppError(ErrorCode.VALIDATION, "无效的附件项 key", status_code=422)
-    return raw
-
-
+# 保留原有目录入口，调用方可为一次组卷指定独立的附件根目录。
 def slots_root() -> Path:
-    path = tender_assets_dir() / "slots"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return slot_files.slots_root(tender_assets_dir)
 
 
 def slot_dir(key: str) -> Path:
-    safe = sanitize_slot_key(key)
-    path = slots_root() / safe
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return slot_files.slot_dir(key, root=slots_root)
 
 
 def list_slot_files(key: str) -> list[Path]:
-    from api.services.tenders.library_scope import current_company_base
-
-    if current_company_base() is not None:
-        return []
-    folder = slot_dir(key)
-    files = [
-        p
-        for p in folder.iterdir()
-        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _ALLOWED_EXT
-    ]
-    readable = []
-    for path in files:
-        try:
-            if path.stat().st_size > 0:
-                with path.open('rb') as stream:
-                    stream.read(1)
-                readable.append(path)
-        except OSError:
-            continue
-    return sorted(readable, key=lambda p: p.name.lower())
+    return slot_files.list_slot_files(key, directory=slot_dir)
 
 
 def clear_slot(key: str) -> int:
-    folder = slot_dir(key)
-    removed = 0
-    for item in list(folder.iterdir()):
-        if item.is_file():
-            item.unlink(missing_ok=True)
-            removed += 1
-        elif item.is_dir():
-            shutil.rmtree(item, ignore_errors=True)
-            removed += 1
-    return removed
+    return slot_files.clear_slot(key, directory=slot_dir)
 
 
 def save_slot_file(key: str, *, filename: str, data: bytes, replace: bool = False) -> dict[str, object]:
@@ -194,7 +158,6 @@ def missing_library_notes(
     slots: list[PlaceholderItem], media: dict, *, volume: str = '',
 ) -> list[str]:
     from api.services.tenders.categories import slot_volume
-    from api.services.tenders.placeholders import CRITICAL_SLOT_KEYS
 
     return [f'资料库缺少{slot.title}，请在资料库对应项上传' for slot in slots
             if slot.key in CRITICAL_SLOT_KEYS and not media.get(slot.key)
@@ -216,18 +179,7 @@ def drawing_dir(invitation_id: str) -> Path:
 
 
 def list_drawing_files(invitation_id: str) -> list[Path]:
-    raw = (invitation_id or "").strip()
-    if not _DRAWING_ID_RE.fullmatch(raw):
-        return []
-    folder = tender_assets_dir() / "drawings" / raw
-    if not folder.is_dir():
-        return []
-    files = [
-        p
-        for p in folder.iterdir()
-        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _ALLOWED_EXT
-    ]
-    return sorted(files, key=lambda p: p.name.lower())
+    return slot_files.list_drawing_files(invitation_id, assets_dir=tender_assets_dir)
 
 
 def attach_invitation_drawings(
@@ -243,15 +195,7 @@ def attach_invitation_drawings(
 
 
 def drawing_slot_status(invitation_id: str = "") -> dict[str, object]:
-    files = list_drawing_files(invitation_id)
-    return {
-        "key": TECH_DRAWING_SLOT.key,
-        "title": TECH_DRAWING_SLOT.title,
-        "hint": TECH_DRAWING_SLOT.hint or "",
-        "fileCount": len(files),
-        "files": [{"name": p.name, "sizeBytes": p.stat().st_size} for p in files],
-    }
-
+    return slot_files.drawing_file_summary(list_drawing_files(invitation_id))
 
 def save_drawing_file(
     *,

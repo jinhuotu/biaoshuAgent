@@ -85,3 +85,51 @@ def assert_insertable(doc, anchor):
         anchor = anchor.getparent()
     if anchor in directory_blocks(doc):
         raise ValueError('投标文件格式目录及说明区禁止插入附件或占位内容，请定位实际正文章节')
+
+
+def _instruction(node):
+    return ' '.join([*(n.text or '' for n in node.iter(qn('w:instrText'))),
+                     *(n.get(qn('w:instr'), '') for n in node.iter(qn('w:fldSimple')))])
+
+
+def _is_toc(node):
+    instructions = [*(n.text or '' for n in node.iter(qn('w:instrText'))),
+                    *(n.get(qn('w:instr'), '') for n in node.iter(qn('w:fldSimple')))]
+    return any(re.match(r'^\s*TOC\b', value) for value in instructions)
+
+
+def toc_regions(doc):
+    """按正文顶层节点定位目录域，覆盖内容控件、跨段域和残留页码行。"""
+    children = list(doc.element.body)
+    regions = []
+    active = None
+    depth = 0
+    for i, node in enumerate(children):
+        if active is None and _is_toc(node):
+            active = i
+            # The instruction can follow its begin in an earlier paragraph.
+            if not any(n.get(qn('w:fldCharType')) == 'begin' for n in node.iter(qn('w:fldChar'))):
+                if i and any(n.get(qn('w:fldCharType')) == 'begin' for n in children[i-1].iter(qn('w:fldChar'))):
+                    active = i-1
+                    depth = 1
+        if active is not None:
+            for field in node.iter(qn('w:fldChar')):
+                kind = field.get(qn('w:fldCharType'))
+                depth += (kind == 'begin') - (kind == 'end')
+            if depth <= 0:
+                regions.append(children[active:i+1])
+                active = None
+                depth = 0
+    if active is not None:
+        # A malformed field must never consume the rest of the body.
+        regions.append([children[active]])
+    covered = {n for region in regions for host in region for n in host.iter()}
+    # Earlier technical synchronizers appended cached rows *after* the TOC end.
+    # Treat these as residual cache, never as body headings or extra directories.
+    for node in children:
+        if (node not in covered and node.tag == qn('w:p')
+                and re.search(r'\bPAGEREF\b', _instruction(node))
+                and list(node.iter(qn('w:tab')))
+                and not list(node.iter(qn('w:drawing')))):
+            regions.append([node])
+    return regions

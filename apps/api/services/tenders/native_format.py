@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 from io import BytesIO
-from pathlib import Path
 
 from docx import Document
 from docx.oxml import OxmlElement
@@ -13,231 +12,24 @@ from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 from lxml import etree
 
+from api.services.tenders import format_source
+from api.services.tenders.format_index import (
+    word_format_section as word_format_section,
+    _text,
+    _directory_entry,
+    _key,
+    _COVER_LINE as _COVER_LINE,
+    _cover_signoff,
+    _format_banner,
+    _is_body_chapter,
+    _physical_chapter,
+)
+from api.services.tenders.native_outline import prefer_native_format as prefer_native_format
 from api.services.tenders.schema import BidBrief, OutlineItem
 
 
-def word_format_section(path: Path, *, include_table_text: bool = True) -> tuple[str, str]:
-    """Read the real body heading (including Heading 3), excluding directory links."""
-    from api.services.tenders.slice_rules import is_format_end, is_format_start
-
-    if not path.is_file():
-        return "", ""
-    doc = Document(path)
-    children = list(doc.element.body)
-    starts = []
-    for i, el in enumerate(children):
-        if el.tag != qn("w:p") or _directory_entry(el):
-            continue
-        text = _text(el)
-        if is_format_start(text):
-            starts.append(i)
-    if not starts:
-        # Outline extraction still needs paragraph provenance when a template
-        # has no explicit format-section boundary.
-        return "", "" if include_table_text else "\n".join(
-            _text(p) for p in children if p.tag == qn("w:p") and not _directory_entry(p)
-        )
-    start = starts[-1]
-    end = next(
-        (
-            i
-            for i in range(start + 1, len(children))
-            if children[i].tag == qn("w:p")
-            and not _directory_entry(children[i])
-            and is_format_end(_text(children[i]))
-        ),
-        len(children),
-    )
-    lines = [_text(children[start])]
-    lines.extend(
-        _text(p) for el in children[start + 1 : end] for p in el.iter(qn("w:p"))
-        if include_table_text or next(p.iterancestors(qn("w:tbl")), None) is None
-    )
-    return _text(children[start]), "\n".join(lines)
-
-
-def _text(el) -> str:
-    return "".join(n.text or "" for n in el.iter(qn("w:t"))).strip()
-
-
-def _directory_entry(el) -> bool:
-    style = el.find("w:pPr/w:pStyle", el.nsmap)
-    return (
-        "PAGEREF" in el.xml
-        or el.find(".//w:r/w:tab", el.nsmap) is not None
-        or next(el.iter(qn("w:hyperlink")), None) is not None
-        or (style is not None and re.match(r"TOC\d*$", style.get(qn("w:val"), ""), re.I))
-    )
-
-
-def prefer_native_format(brief: BidBrief) -> bool:
-    """Enforce the original-format choice before stale client flags select a builder."""
-    from api.services.tenders.assets import tender_invitations_dir
-    from api.services.tenders.slice_rules import is_format_start
-
-    chapter = brief.outlineChapter
-    section = ""
-    if re.fullmatch(r"[a-f0-9]{10,16}", brief.invitationId or ""):
-        heading, section = word_format_section(
-            tender_invitations_dir() / f"{brief.invitationId}.docx", include_table_text=False
-        )
-        if heading:
-            chapter = heading
-    if not is_format_start(chapter):
-        return False
-    brief.outlineChapter = chapter
-    brief.layoutMode = "outline"
-    brief.requirementsDriven = False
-    # A previous requirements-only generation can leave synthetic group headings.
-    # Recover the original chapter order and carry forward edits by section title.
-    if section and (
-        not brief.outlineItems or any(i.id.startswith("req-group-") for i in brief.outlineItems)
-    ):
-        from api.services.tenders.outline import extract_outline
-
-        _, recovered = extract_outline(section)
-        if recovered:
-            old = {
-                _key(i.title): i for i in brief.outlineItems if not i.id.startswith("req-group-")
-            }
-            merged = []
-            for item in recovered:
-                edited = old.pop(_key(item.title), None)
-                merged.append(edited if edited is not None else item)
-            merged.extend(old.values())
-            brief.outlineItems = merged
-    _supplement_outline(brief)
-    _recover_styled_chapters(brief)
-    return True
-
-
-def _recover_styled_chapters(brief: BidBrief) -> None:
-    """Recover actual Word chapter styles when text extraction lost their numbering."""
-    from api.services.tenders.outline import classify_kind, is_outline_chapter
-    from api.services.tenders.pdf_format import _word_format_file, toc_block_ids
-    from api.services.tenders.slice_rules import is_format_start
-
-    src = _word_format_file(brief.invitationId)
-    if src is None:
-        return
-    doc = Document(src)
-    toc = set(toc_block_ids(doc))
-    keys = {_key(i.title) for i in brief.outlineItems}
-    ranked = []
-    for p in doc.paragraphs:
-        text = p.text.strip()
-        if (
-            p._p in toc
-            or _directory_entry(p._p)
-            or not text
-            or _cover_signoff(text)
-            or is_format_start(text)
-            or re.sub(r"\s+", "", text)
-            in {"目录", "投标文件", "响应文件", "商务标", "技术标", "封面格式"}
-        ):
-            continue
-        rank = None
-        style = p.style
-        while style is not None:
-            level = style.element.find("w:pPr/w:outlineLvl", style.element.nsmap)
-            match = re.match(r"Heading\s*(\d+)$", style.name, re.I)
-            if level is not None:
-                rank = int(level.get(qn("w:val"), "9")) + 1
-                break
-            if match:
-                rank = int(match.group(1))
-                break
-            style = style.base_style
-        direct = p._p.find("w:pPr/w:outlineLvl", p._p.nsmap)
-        if direct is not None:
-            rank = int(direct.get(qn("w:val"), "9")) + 1
-        item = OutlineItem(
-            id="native-chapter-" + str(len(brief.outlineItems) + len(ranked)),
-            title=text,
-            rawTitle=text,
-            kind=classify_kind(text),
-        )
-        if rank is not None and rank <= 9 and is_outline_chapter(item):
-            ranked.append((rank, item))
-    stack = []
-    for rank, item in ranked:
-        while stack and stack[-1] >= rank:
-            stack.pop()
-        stack.append(rank)
-        if _key(item.title) not in keys:
-            item.level = min(4, len(stack))
-            item.tocEligible = True
-            brief.outlineItems.append(item)
-            keys.add(_key(item.title))
-
-
-def _key(title: str) -> str:
-    from api.services.tenders.outline import toc_title_key
-
-    value = toc_title_key(title)
-    value = value.replace("已标价的工程量清单", "已标价工程量清单")
-    value = re.sub(r"^第[一二三四五六七八九十百0-9]+部分[、.．]?", "", value)
-    value = re.sub(r"[（(](?:货物|工程|服务)[)）]$", "", value)
-    # The directory names the form, while the body names the document. Share
-    # their identity for lookup/supplement and retain rawTitle for display.
-    return {"施工组织格式": "施工组织设计"}.get(value, value)
-
-
-def _supplement_outline(brief: BidBrief) -> None:
-    """Only named submission requirements and missing technical essentials are added."""
-    from api.services.tenders.classifier import classify_content
-    from api.services.tenders.outline import classify_kind
-    from api.services.tenders.requirement_bid import invitation_text
-
-    candidates = [
-        (r.targetTitle, r.targetKind)
-        for r in brief.bidRequirements
-        if r.targetTitle and r.targetKind
-    ]
-    text = invitation_text(brief)
-    forms = re.findall(r"《([^》]{2,40}(?:声明函|承诺函|承诺书)(?:[（(]货物[)）])?)》", text)
-    forms.extend(
-        line.strip()
-        for line in text.splitlines()
-        if re.fullmatch(
-            r"[^：:。；;\n]{2,35}(?:声明函|承诺函|承诺书)(?:[（(]货物[)）])?", line.strip()
-        )
-        and not any(w in line for w in ("提供", "提交", "应当", "必须"))
-    )
-    candidates.extend((title, classify_kind(title)) for title in forms)
-    # Full and technical volumes need actual technical sections even if the source
-    # format supplies only business forms. They remain pending until drafted.
-    for kind, title in (("tech_plan", "技术方案"), ("tech_dev", "技术偏离表")):
-        if not any(i.kind == kind for i in brief.outlineItems):
-            candidates.append((title, kind))
-    keys = {_key(i.title) for i in brief.outlineItems}
-    ids = {i.id for i in brief.outlineItems}
-    for title, kind in candidates:
-        named_form = bool(
-            re.fullmatch(
-                r".{2,35}(?:声明函|承诺函|承诺书)(?:[（(]货物[)）])?",
-                title,
-            )
-        )
-        if _key(title) in keys or (not named_form and classify_content(title).role != "chapter"):
-            continue
-        index = len(brief.outlineItems) + 1
-        while f"native-extra-{index}" in ids:
-            index += 1
-        item = OutlineItem(
-            id=f"native-extra-{index}",
-            title=title,
-            rawTitle=title,
-            kind=kind or "commitment_copy",
-            source="generate",
-        )
-        brief.outlineItems.append(item)
-        ids.add(item.id)
-        keys.add(_key(title))
-
-
 def selected_items(brief: BidBrief, volume: str) -> list[OutlineItem]:
-    from api.services.tenders.categories import is_volume_label
+    from api.services.tenders.volume_rules import is_volume_label
 
     return [
         i
@@ -250,7 +42,7 @@ def selected_items(brief: BidBrief, volume: str) -> list[OutlineItem]:
 
 
 def section_volume(item: OutlineItem) -> str:
-    from api.services.tenders.categories import item_volume
+    from api.services.tenders.volume_rules import item_volume
 
     if item.kind in {"scan", "unknown", "company"} and any(
         word in item.title for word in ("技术证明", "技术资料", "技术方案", "技术参数")
@@ -292,7 +84,7 @@ def _native_chapters(brief) -> bool:
 
 
 def _body_toc_block(doc, brief):
-    from api.services.tenders.pdf_format import toc_block_ids
+    from api.services.tenders.format_index import toc_block_ids
 
     block = toc_block_ids(doc)
     if not _native_chapters(brief):
@@ -314,50 +106,6 @@ def _body_toc_block(doc, brief):
         ):
             return block[:n]
     return block
-
-
-def _physical_chapter(p, doc) -> bool:
-    """Only standalone chapter paragraphs; never field labels inside a table."""
-    from api.services.tenders.format_rules import peel_toc_lead
-
-    text = _text(p)
-    from api.services.tenders.word_structure import numbering_info
-    numbering = numbering_info(doc, p)
-    if re.match(r"^\s*[A-Za-z][.．、）)]", text) or (numbering and numbering[2] in {'upperLetter', 'lowerLetter'}):
-        return False
-    if (
-        not text
-        or len(text) > 70
-        or _directory_entry(p)
-        or _cover_signoff(text)
-        or _format_banner(text)
-        or re.search(r"[：:。；;]|【待|尚未响应", text)
-    ):
-        return False
-    bare = _key(peel_toc_lead(text))
-    if bare in {"目录", "目次", "投标文件", "响应文件", "商务标", "技术标"}:
-        return False
-    # These forms are genuine chapters even when Word gave them Normal style.
-    if re.fullmatch(
-        r"投标函(?:附录|及投标函附录)?|响应函|法定代表人身份证明|授权委托书|"
-        r"投标保证金|已标价(?:的)?工程量清单|项目管理机构|资格审查资料",
-        bare,
-    ):
-        return True
-    if _is_body_chapter(p) or re.match(r"^[（(][一二三四五六七八九十]+[）)]\S", text):
-        return True
-    from api.services.tenders.word_structure import numbering_info
-
-    numbered = numbering_info(doc, p)
-    if numbered is not None and numbered[2].startswith("chineseCounting"):
-        return True
-    style = Paragraph(p, doc).style
-    while style is not None:
-        outline = style.element.find("w:pPr/w:outlineLvl", style.element.nsmap)
-        if outline is not None and int(outline.get(qn("w:val"), "9")) < 9:
-            return True
-        style = style.base_style
-    return False
 
 
 def _physical_item(p, doc, existing=None):
@@ -417,31 +165,9 @@ def body_headings(doc, brief: BidBrief) -> list[tuple]:
     return result
 
 
-def _format_banner(text: str) -> bool:
-    n = re.sub(r"\s+", "", text or "")
-    if n in {"封面", "封面格式"}:
-        return True
-    return "投标文件格式" in n or "响应文件格式" in n
-
-
-def _is_body_chapter(el) -> bool:
-    if el.tag != qn("w:p") or _directory_entry(el):
-        return False
-    style = el.find("w:pPr/w:pStyle", el.nsmap)
-    style_id = style.get(qn("w:val"), "") if style is not None else ""
-    if re.match(r"(Heading|标题)\s*\d", style_id, re.I):
-        return True
-    if el.find("w:pPr/w:outlineLvl", el.nsmap) is not None:
-        return True
-    n = re.sub(r"\s+", "", _text(el))
-    return bool(
-        re.match(r"^(?:第[一二三四五六七八九十0-9]+[章节部分]|[一二三四五六七八九十]{1,3}、)", n)
-    )
-
-
 def _front_signoffs(doc) -> list:
     """封面落款。目录标题前后都算封面，正文章节之后的签章行不算。"""
-    from api.services.tenders.pdf_format import _is_toc_heading
+    from api.services.tenders.format_index import _is_toc_heading
 
     found = []
     seen_toc = False
@@ -587,14 +313,15 @@ def original_cover(doc, brief: BidBrief) -> list:
 
 def supplement_sections(doc, brief: BidBrief, volume: str, *, media=None) -> list[str]:
     """Append absent sections in the same document, preserving all native XML/parts."""
-    from api.services.tenders.assemble import _write_body, _write_heading
+    from api.services.tenders.body_render import _write_body
+    from api.services.tenders.chapter_render import _write_heading
     from api.services.tenders.assets import find_chapter5_template
     from api.services.tenders.modules import MODULE_KINDS, render_module
     from api.services.tenders.word_structure import outline_level
 
     present = {_key(item.title) for _, _, item in body_sections(doc, brief)}
-    from api.services.tenders.section_materials import sections, _heading_text, _key as section_key
-    from api.services.tenders.pdf_format import toc_block_ids
+    from api.services.tenders.section_index import sections, _heading_text, _key as section_key
+    from api.services.tenders.format_index import toc_block_ids
     source_titles = {section_key(_heading_text(head)) for head, _, _ in sections(doc,set(toc_block_ids(doc)))}
     template_path = find_chapter5_template()
     template = Document(template_path) if template_path is not None else None
@@ -609,7 +336,7 @@ def supplement_sections(doc, brief: BidBrief, volume: str, *, media=None) -> lis
             continue
         if _key(item.title) in present:
             continue
-        from api.services.tenders.section_materials import _key as material_title_key
+        from api.services.tenders.section_index import _key as material_title_key
         wanted = material_title_key(source_title)
         if any(
             material_title_key(_text(p)).startswith(wanted)
@@ -705,7 +432,7 @@ def _copy_template_section(doc, template, item: OutlineItem) -> bool:
     children = list(template.element.body)
     # Only actual heading paragraphs can bound the selected built-in section.
     from api.services.tenders.outline import classify_kind
-    from api.services.tenders.pdf_format import toc_block_ids
+    from api.services.tenders.format_index import toc_block_ids
 
     toc = set(toc_block_ids(template))
     headings = [
@@ -866,7 +593,7 @@ def _toc_visible_title(text: str, el=None) -> str:
 
 def _toc_para_level(el, text: str, doc=None) -> int:
     from api.services.tenders.outline import _extracted_item_level
-    from api.services.tenders.pdf_format import _outline_level
+    from api.services.tenders.format_index import _outline_level
 
     if doc is not None:
         from api.services.tenders.word_structure import numbering_info
@@ -906,7 +633,7 @@ def _toc_para_level(el, text: str, doc=None) -> int:
 
 
 def _read_toc_entries(block, doc=None) -> list[dict]:
-    from api.services.tenders.pdf_format import _TOC_PIECE, _toc_row_label
+    from api.services.tenders.format_index import _TOC_PIECE, _toc_row_label
 
     rows = []
     from api.services.tenders.word_structure import numbering_labels
@@ -977,7 +704,7 @@ def _is_format_chapter_toc(rows: list[dict], brief=None) -> bool:
 
 
 def _anchor_keys(title: str) -> list[str]:
-    from api.services.tenders.pdf_format import _title_keys
+    from api.services.tenders.format_index import _title_keys
 
     keys: list[str] = []
     plain = re.sub(r'[“”"‘’]', "", title)
@@ -990,12 +717,11 @@ def _anchor_keys(title: str) -> list[str]:
     return keys
 
 
-def _source_toc_rows(brief, current):
+def _source_toc_rows(brief, current, resolve_format: format_source.FormatPath):
     """Read the immutable source format, never a previously rebuilt output TOC."""
-    from api.services.tenders.pdf_format import _word_format_file
 
     if _native_chapters(brief) and brief.invitationId:
-        path = _word_format_file(brief.invitationId)
+        path = resolve_format(brief.invitationId)
         if path is not None:
             source = Document(path)
             rows = _read_toc_entries(_body_toc_block(source, brief), source)
@@ -1005,7 +731,7 @@ def _source_toc_rows(brief, current):
 
 
 def _find_body_anchor(children, cursor: int, title: str, block: list, *, skip=None):
-    from api.services.tenders.pdf_format import _toc_heading_hit
+    from api.services.tenders.format_index import _toc_heading_hit
 
     keys = _anchor_keys(title)
     want = _key(title)
@@ -1132,24 +858,30 @@ def _sync_format_outline(brief: BidBrief, items: list[OutlineItem]) -> list[Outl
     return ordered
 
 
-def ensure_toc_rows(doc, brief: BidBrief, *, volume: str = "", preserve_headings: bool = False) -> None:
+def ensure_toc_rows(
+    doc, brief: BidBrief, *, volume: str = "", preserve_headings: bool = False,
+    resolve_format: format_source.FormatPath | None = None,
+) -> None:
     """Rebuild only chapter rows, with stable real-body anchors and numbered levels."""
-    from api.services.tenders.assemble import _fill_toc_pages
-    from api.services.tenders.document import (
+    from api.services.tenders.chapter_render import fill_toc_pages as _fill_toc_pages
+    from api.services.tenders.word_bookmarks import (
         _apply_toc_indent,
         _bookmark_paragraph,
         _subset_bookmarks,
         _write_toc_line,
     )
     from api.services.tenders.outline import subset_toc_titles
-    from api.services.tenders.pdf_format import _styled_p
+    from api.services.tenders.word_structure import _styled_p
 
     block = _body_toc_block(doc, brief)
     _restore_form_body_titles(doc, brief, block)
     sections = body_sections(doc, brief)
     # 落款行可能和大纲标题撞车，目录锚点从它后面的正文章节起
     placed = [row for row in sections if not _cover_signoff(_text(row[1]))] or sections
-    original = _source_toc_rows(brief, _read_toc_entries(block, doc))
+    # 目录必须来自本次组卷使用的同一份原件，不能把中途改写的输出当作源文件。
+    original = _source_toc_rows(
+        brief, _read_toc_entries(block, doc), resolve_format or format_source.word_format_file
+    )
     authoritative = _native_chapters(brief) and bool(original)
     format_toc = authoritative or _is_format_chapter_toc(original, brief)
     if format_toc:
@@ -1217,7 +949,7 @@ def ensure_toc_rows(doc, brief: BidBrief, *, volume: str = "", preserve_headings
             if paragraph.style.name == "Heading 1" and title_canon(paragraph.text)[0] == 1:
                 paragraph.style = "Heading 2"
                 # A literal legacy ordinal is a formatting artifact on an unlisted form.
-                from api.services.tenders.document import _replace_inline_span
+                from api.services.tenders.word_structure import replace_inline_span as _replace_inline_span
                 from api.services.tenders.format_rules import peel_toc_lead
 
                 text = paragraph.text.strip()
@@ -1446,7 +1178,7 @@ def ensure_toc_rows(doc, brief: BidBrief, *, volume: str = "", preserve_headings
 
 def _clean_toc_gap(title, first_body, rows) -> None:
     """Check the rebuilt TOC-to-body gap and remove any surviving old cache rows."""
-    from api.services.tenders.pdf_format import _is_toc_heading, _toc_row_label
+    from api.services.tenders.format_index import _is_toc_heading, _toc_row_label
 
     body = title.getparent()
     host = first_body
@@ -1479,7 +1211,7 @@ def _clean_toc_gap(title, first_body, rows) -> None:
 
 def _validation_body_start(doc, children, rows, first_target: int) -> int:
     """Recognize an original, unlisted form before the first TOC target, read-only."""
-    from api.services.tenders.pdf_format import _toc_row_label, toc_block_ids
+    from api.services.tenders.format_index import _toc_row_label, toc_block_ids
     from api.services.tenders.word_structure import outline_level
 
     block = set(toc_block_ids(doc))
@@ -1531,7 +1263,7 @@ def reconcile_toc_references(doc) -> dict:
     必须在 validate_native_toc 之前调用，否则孤儿行会让校验直接抛 422。
     返回 {"rebound": n, "dropped": n, "droppedTexts": [...]} 供回执核对。
     """
-    from api.services.tenders.document import _pageref_bookmark
+    from api.services.tenders.word_bookmarks import _pageref_bookmark
 
     def norm(text: str) -> str:
         """去掉序号前缀、空白和标点，只留可比对的主体文字。"""
@@ -1595,8 +1327,8 @@ def reconcile_toc_references(doc) -> dict:
 
 def validate_native_toc(doc) -> dict:
     """Validate the final DOCX's complete TOC-to-body interval, not just a row list."""
-    from api.services.tenders.document import _pageref_bookmark
-    from api.services.tenders.pdf_format import _is_toc_heading
+    from api.services.tenders.word_bookmarks import _pageref_bookmark
+    from api.services.tenders.format_index import _is_toc_heading
     from common.errors import AppError, ErrorCode
 
     children = list(doc.element.body)
@@ -1647,9 +1379,9 @@ def validate_native_toc(doc) -> dict:
 
 def _restore_form_body_titles(doc, brief: BidBrief, block: list) -> None:
     """Legacy outline renderers used TOC labels as the only visible form titles."""
-    from api.services.tenders.document import _pageref_bookmark
+    from api.services.tenders.word_bookmarks import _pageref_bookmark
     from api.services.tenders.outline import is_outline_chapter
-    from api.services.tenders.pdf_format import _styled_p
+    from api.services.tenders.word_structure import _styled_p
 
     present = {_key(item.title) for _, _, item in body_sections(doc, brief)}
     present.update(
@@ -1706,45 +1438,23 @@ def _collapse_toc_page_breaks(anchor) -> None:
         cursor = previous
 
 
-_COVER_LINE = (
-    re.compile(r"^(?:投标人|供应商)(?:名称)?[：:]?.{0,24}(?:加盖公章|盖单位章|盖章)[)）]?[：:]?$"),
-    re.compile(
-        r"^(?:法定代表人|法人代表)(?:或(?:其)?(?:委托|授权)代理人)?[：:]?.{0,24}"
-        r"(?:签字或盖章|签字|签章|盖章)[)）]?[：:]?(?:年月|年[_＿]*月[_＿]*日)?$"
-    ),
-    re.compile(r"^(?:日期[：:])?[_＿]*年[_＿]*月[_＿]*日$"),
-    re.compile(r"^年月日$"),
-    re.compile(r"^日期[：:]?$"),
-    re.compile(r"^(?:日期[：:])?\d{4}年\d{1,2}月\d{1,2}日$"),
-)
-
-
-def _cover_signoff(text: str) -> bool:
-    n = re.sub(r"\s+", "", text or "")
-    if not n or len(n) > 40:
-        return False
-    from api.services.tenders.format_rules import peel_toc_lead
-
-    return any(pat.fullmatch(value) for value in (n, peel_toc_lead(n)) for pat in _COVER_LINE)
-
-
 def fill_native_cover(doc, brief: BidBrief) -> None:
     """Fill cover fields within existing runs, retaining their fonts and paragraph XML."""
     doc.element._fill_styles = doc.styles.element
-    from api.services.tenders.document import _ymd
-    from api.services.tenders.pdf_format import (
+    from api.services.tenders.form_blanks import (
+        _blank_text, _blank_tokens, _fill_date_placeholders, _run_under, _write_blank_span, _ymd,
+    )
+    from api.services.tenders.form_values import (
         _fill_hints, _replace_span, _swap_tokens, _fill_para_blanks,
-        _fill_label_gap, _fill_mixed_hints, _fill_date_placeholders, _tech_cover_nodes,
-        _blank_text, _write_blank_span, _blank_tokens, _run_under,
+        _fill_label_gap, _fill_mixed_hints,
     )
 
     children = _cover_elements(doc, brief)
     number = brief.tenderNo.strip()
     if not number:
         from api.services.tenders.format_rules import extract_tender_no
-        from api.services.tenders.requirement_bid import invitation_text
 
-        number = extract_tender_no(invitation_text(brief))
+        number = extract_tender_no(format_source.invitation_text(brief))
     values = (
         ("项目名称", brief.projectName),
         ("招标编号", number),

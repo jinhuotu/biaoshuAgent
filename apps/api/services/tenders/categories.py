@@ -2,199 +2,35 @@
 
 from __future__ import annotations
 
-from api.services.tenders.placeholders import TECH_DRAWING_KEY
+from api.services.tenders import tech_text
+from api.services.tenders.material_slots import TECH_DRAWING_KEY
 from api.services.tenders.schema import BidBrief, PlaceholderItem
-
-BUSINESS_SLOT_KEYS = frozenset(
-    {
-        "id_legal",
-        "id_agent",
-        "perf",
-        "finance",
-        "credit",
-        "bond",
-        "seal",
-        "license",
-        "bank_permit",
-        "iso",
-        "commitment",
-    }
+from api.services.tenders.tech_text import tech_outline_items, tech_plan_text
+from api.services.tenders.volume_rules import (
+    BUSINESS_SLOT_KEYS as BUSINESS_SLOT_KEYS,
+    TECHNICAL_SLOT_KEYS as TECHNICAL_SLOT_KEYS,
+    is_volume_label as is_volume_label,
+    item_volume as item_volume,
+    slot_volume,
+    title_goes_technical as title_goes_technical,
 )
-TECHNICAL_SLOT_KEYS = frozenset({"product", TECH_DRAWING_KEY})
+
 HIGH_DISQUALIFY_KEYS = frozenset({"id_legal", "id_agent", "bond", "seal", "finance", "credit"})
 
-LEGACY_TECH_FIELDS: tuple[str, ...] = (
-    "constructionPlan",
-    "layoutPlan",
-    "powerPlan",
-    "omPlan",
-    "schedulePlan",
-)
+LEGACY_TECH_FIELDS = tech_text.LEGACY_TECH_FIELDS
 TECH_CHAPTERS: tuple[tuple[str, str, str], ...] = (
     ("techPlanNote", "技术方案说明", "按本邀请书各技术章起草，缺事实标待补充，不要编造数量"),
 )
 
-PENDING_DRAFT = "【待响应】请按招标文件补充本章响应，缺事实处勿编造。"
-PENDING_FACT = "【待补充】"
-TECH_CHAPTER_KINDS = frozenset({"tech_plan", "tech_chapter"})
-
-_TECH_TITLE_MARK = (
-    "方案",
-    "组织设计",
-    "质量",
-    "安全",
-    "进度",
-    "措施",
-    "保证体系",
-    "技术规格",
-    "图纸",
-    "工艺",
-    "信息化",
-    "风险",
-    "环保",
-    "售后",
-    "培训",
-    "验收",
-    "调试",
-    "运维",
-    "偏离",
-    "偏差",
-)
-_TECH_KINDS = frozenset({"tech_dev", "tech_plan", "tech_chapter"})
-_BIZ_KINDS = frozenset(
-    {"letter", "legal_id", "auth", "quote", "biz_dev", "commitment_copy", "performance", "factory", "company"}
-)
-_VOLUME_LABELS = frozenset({"商务标", "技术标", "商务部分", "技术部分", "商务标书", "技术标书"})
-# 资格词先于「质量 / 安全 / 进度」，避免质量保证金进技术卷。
-_BIZ_TITLE_CUE = (
-    "保证金",
-    "资格",
-    "营业执照",
-    "执照",
-    "资质",
-    "财务",
-    "信用",
-    "承诺函",
-    "承诺书",
-    "授权",
-    "投标函",
-    "商务偏离",
-    "商务偏差",
-    "业绩",
-)
-_TECH_TITLE_CUE = (
-    "技术标准",
-    "技术参数",
-    "技术方案",
-    "施工组织",
-    "施工方案",
-    "实施方案",
-    "技术偏离",
-    "技术偏差",
-)
-
-
-def _title_cue(title: str) -> str:
-    n = "".join((title or "").split())
-    if not n:
-        return ""
-    if any(k in n for k in _BIZ_TITLE_CUE):
-        return "business"
-    if title_goes_technical(n) or any(k in n for k in _TECH_TITLE_CUE):
-        return "technical"
-    return ""
-
-
-def slot_volume(key: str, title: str = "") -> str:
-    if key in TECHNICAL_SLOT_KEYS:
-        return "technical"
-    if key in BUSINESS_SLOT_KEYS:
-        return "business"
-    cue = _title_cue(title)
-    if cue:
-        return cue
-    blob = f"{key}{title}"
-    if any(mark in blob for mark in _TECH_TITLE_MARK):
-        return "technical"
-    return "business"
-
-
-def is_volume_label(title: str) -> bool:
-    n = "".join((title or "").split())
-    n = n.replace("投标文件", "").replace("响应文件", "")
-    return n in _VOLUME_LABELS
-
-
-def item_volume(*, kind: str = "", title: str = "", key: str = "") -> str:
-    kind = (kind or "").strip()
-    if kind in _TECH_KINDS:
-        return "technical"
-    # 函/报价/商务偏离等已定则不改卷，避免动商务标生成。
-    if kind in _BIZ_KINDS:
-        return "business"
-    cue = _title_cue(title)
-    if cue:
-        return cue
-    if title_goes_technical(title):
-        return "technical"
-    return slot_volume(key, title)
-
-
-def title_goes_technical(title: str) -> bool:
-    n = "".join((title or "").split())
-    if not n:
-        return False
-    if "发包人代表" in n:
-        return True
-    if "撤换" in n and "发包人" in n:
-        return True
-    return False
+PENDING_DRAFT = tech_text.PENDING_DRAFT
+PENDING_FACT = tech_text.PENDING_FACT
+TECH_CHAPTER_KINDS = tech_text.TECH_CHAPTER_KINDS
+is_tech_chapter_kind = tech_text.is_tech_chapter_kind
+chapter_draft_text = tech_text.chapter_draft_text
 
 
 def is_high_disqualify(key: str) -> bool:
     return key in HIGH_DISQUALIFY_KEYS
-
-
-def is_tech_chapter_kind(kind: str) -> bool:
-    return (kind or "").strip() in TECH_CHAPTER_KINDS
-
-
-def tech_outline_items(brief: BidBrief):
-    return [
-        item
-        for item in (brief.outlineItems or [])
-        if not item.skipped and is_tech_chapter_kind(item.kind)
-    ]
-
-
-def tech_plan_text(brief: BidBrief) -> str:
-    drafts = [
-        str(getattr(item, "draftBody", "") or "").strip()
-        for item in tech_outline_items(brief)
-        if str(getattr(item, "draftBody", "") or "").strip()
-    ]
-    if drafts:
-        return "\n\n".join(drafts)
-    note = str(getattr(brief, "techPlanNote", "") or "").strip()
-    if note:
-        return note
-    parts = [str(getattr(brief, field, "") or "").strip() for field in LEGACY_TECH_FIELDS]
-    return "\n\n".join(part for part in parts if part)
-
-
-def chapter_draft_text(item, brief: BidBrief) -> str:
-    draft = str(getattr(item, "draftBody", "") or "").strip()
-    if draft:
-        return draft
-    note = tech_plan_text(brief)
-    if note:
-        items = tech_outline_items(brief)
-        if len(items) <= 1:
-            return note
-        n = "".join((getattr(item, "title", "") or "").split())
-        if "实施方案" in n or "技术方案" in n or n.endswith("技术标"):
-            return note
-    return PENDING_DRAFT
 
 
 def tech_plan_body(brief: BidBrief) -> str:
@@ -226,18 +62,25 @@ def technical_soft_issues(
         issues.append("技术标：技术方案尚未起草")
     if getattr(brief, "autoDraftTechPlan", False):
         body = "\n".join((item.draftBody or "") for item in tech_outline_items(brief))
-        from api.services.tenders.gen_tech_plan import _technical_requirements
-
         from api.services.tenders.assets import load_invitation_text
+        from api.services.tenders.technical_scoring import is_scoring, technical_requirements
 
-        reqs = _technical_requirements(brief, load_invitation_text(brief.invitationId))
+        reqs = technical_requirements(brief, load_invitation_text(brief.invitationId))
         covered = {"".join((line.requirement or "").split()) for line in brief.deviationLines}
-        missing = [r.text for r in reqs if "".join(r.text.split()) not in covered]
+        # 评分点只核对目标章节，偏离表只核对非评分要求。
+        missing = [
+            r.text for r in reqs if not is_scoring(r) and "".join(r.text.split()) not in covered
+        ]
         if missing:
             issues.append(f"技术标：{len(missing)} 条技术要求未列入偏离表（{missing[0][:32]}）")
-        titles_with_body = {item.title for item in tech_outline_items(brief) if (item.draftBody or "").strip()}
-        score_gaps = [r.text for r in reqs if r.category == "scoring" and r.targetTitle
-                      and r.targetTitle not in titles_with_body]
+        titles_with_body = {
+            item.title for item in tech_outline_items(brief) if (item.draftBody or "").strip()
+        }
+        score_gaps = [
+            r.text
+            for r in reqs
+            if is_scoring(r) and r.targetTitle and r.targetTitle not in titles_with_body
+        ]
         if score_gaps:
             issues.append(f"技术标：{len(score_gaps)} 个评分点对应章节正文仍为空（{score_gaps[0][:32]}）")
         unlocated = [line.requirement for line in brief.deviationLines

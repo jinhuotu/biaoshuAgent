@@ -5,11 +5,11 @@ import hashlib
 import json
 import logging
 import re
-from pathlib import Path
 
 from docx import Document
 from docx.oxml.ns import qn
 
+from api.services.tenders.format_rules import technical_title_key as key
 from api.services.tenders.prompts import get_prompt
 from common.errors import AppError, ErrorCode
 
@@ -101,10 +101,6 @@ def _score_rows(doc, chapters):
     return out,totals
 
 
-def key(text):
-    return re.sub(r'[^\w\u4e00-\u9fff]', '', str(text)).casefold()
-
-
 def text(el):
     return ''.join(t.text or '' for t in el.iter(qn('w:t')))
 
@@ -113,8 +109,9 @@ def structure(brief, doc=None):
     """The numbered sibling group following an explicit drafting instruction owns the points."""
     loaded_format = doc is None
     if doc is None:
-        from api.services.tenders.pdf_format import _word_format_file
-        path = _word_format_file(brief.invitationId)
+        from api.services.tenders.format_source import word_format_file
+
+        path = word_format_file(brief.invitationId)
         if path is None:
             return {}
         doc = Document(path)
@@ -162,18 +159,19 @@ def structure(brief, doc=None):
     if table_chapters:
         criteria = {}
         try:
-            from api.services.tenders.scoring_points import read_scoring_points, word_scoring_blocks
-
-            from api.services.tenders.scoring_points import _item_name, _score
+            from api.services.tenders.scoring_basis import (
+                criterion_name,
+                read_scoring_points,
+                word_scoring_blocks,
+            )
 
             for point in read_scoring_points('', blocks=word_scoring_blocks(doc)):
                 if point.criterion:
                     criteria[key(point.item)] = point.criterion
-                    detail = _item_name(_score(re.sub(r'\s+', '', point.criterion))[0])
+                    detail = criterion_name(point.criterion)
                     criteria.setdefault(key(detail), point.criterion)
         except Exception:
             logger.warning('评分细则正文提取失败，保留章节评分项：%s', getattr(brief, 'invitationId', ''), exc_info=True)
-        chapter_names=[x[0] for x in table_chapters]
         qualified=[]
         for title,total in table_chapters:
             node=next((n for n,v in headings if v==title),None)
@@ -333,11 +331,11 @@ async def draft_package(db, brief, *, client=None):
     spec = structure(brief)
     if not spec:
         return {}, []
-    from api.services.tenders.generation_parallel import complete_json, ordered_generation
     from api.services.tenders.assets import load_invitation_text
-    from api.services.tenders.gen_tech_plan import _user_sources
+    from api.services.tenders.generation_parallel import complete_json, ordered_generation
+    from api.services.tenders.technical_sources import user_sources
     notes=[]
-    sources=_user_sources(brief.techPlanSourceIds,brief=brief,notes=notes)
+    sources=user_sources(brief.techPlanSourceIds,brief=brief,notes=notes)
     from api.services.tenders.tender_facts import extract_tender_facts
     invitation_text=load_invitation_text(brief.invitationId)
     tender_facts=extract_tender_facts(invitation_text)
@@ -353,15 +351,14 @@ async def draft_package(db, brief, *, client=None):
            'contractScope':brief.bidContent or tender_facts.get('scope') or '',
            'engineeringObject':tender_facts.get('engineeringObject') or tender_facts.get('projectType') or '',
            'invitation':invitation_text[:24000],'userSources':sources}
-    from api.services.tenders.categories import LEGACY_TECH_FIELDS
+    from api.services.tenders.tech_text import LEGACY_TECH_FIELDS
     entered={name:getattr(brief,name) for name in LEGACY_TECH_FIELDS if getattr(brief,name,'').strip()}
     if entered:facts['userTechnicalFields']=entered
     if db is not None and brief.techPlanKbIds:
-        from api.services.tenders.extract import _recall_knowledge
-        from api.services.tenders.gen_tech_plan import _style_guide
-        knowledge,_=await _recall_knowledge(db,facts['invitation'],brief.techPlanKbIds,
+        from api.services.tenders.knowledge_recall import recall_knowledge, style_guide
+        knowledge,_=await recall_knowledge(db,facts['invitation'],brief.techPlanKbIds,
             query=brief.projectName+' 技术方案',quiet=True,bidder_name=brief.bidderName)
-        facts['styleReference']=_style_guide([str(r.get('content','')) for r in knowledge if isinstance(r,dict)])
+        facts['styleReference']=style_guide([str(r.get('content','')) for r in knowledge if isinstance(r,dict)])
     # The invitation can be long: source-local technical instructions and table
     # definitions always accompany the project facts, irrespective of truncation.
     context=json.dumps(facts,ensure_ascii=False)
@@ -495,7 +492,7 @@ def validate(package,brief):
 
 def scoped_inputs(brief,slots,media):
     """Reject business material and prose demands at the technical render boundary."""
-    from api.services.tenders.categories import slot_volume, BUSINESS_SLOT_KEYS, TECHNICAL_SLOT_KEYS
+    from api.services.tenders.volume_rules import slot_volume, BUSINESS_SLOT_KEYS, TECHNICAL_SLOT_KEYS
     from api.services.tenders.schema import OutlineItem, PlaceholderItem
     from api.services.tenders.format_rules import peel_toc_lead
     from api.services.tenders.material_identity import standard_material_key

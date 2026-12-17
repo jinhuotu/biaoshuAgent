@@ -24,6 +24,21 @@ class QuoteLineIn(BaseModel):
     note: str = ""
 
 
+def load_quote_lines(raw: object) -> list[QuoteLineIn]:
+    """从历史记录还原有效报价行，跳过格式异常的行，保留原始顺序。"""
+    if not isinstance(raw, list):
+        return []
+    rows: list[QuoteLineIn] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            rows.append(QuoteLineIn.model_validate(item))
+        except Exception:
+            continue
+    return rows
+
+
 class IngestLine(BaseModel):
     seq: str = ""
     group_path: list[str] = Field(default_factory=list)

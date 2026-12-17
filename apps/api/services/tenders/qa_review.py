@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from api.services.tenders.qa import compact_text
+from api.services.tenders.qa_text import compact_text
 
 REVIEW_STATUSES = {"pending", "confirmed", "rectified"}
 

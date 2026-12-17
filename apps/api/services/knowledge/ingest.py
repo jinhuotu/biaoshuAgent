@@ -1,8 +1,8 @@
 """知识库入库与检索：切块 → Embedding → Qdrant；检索带关键词重排。"""
 
 from __future__ import annotations
-from api.services.knowledge.expiry import apply_expiry, expiry_fields
 
+import asyncio
 import hashlib
 import logging
 import secrets
@@ -13,6 +13,15 @@ from fastapi import UploadFile
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.services.knowledge import queue, retrieval
+from api.services.knowledge.asr.chunking import TimedChunk
+from api.services.knowledge.asr.factory import get_asr_provider
+from api.services.knowledge.asr.pipeline import (
+    build_timed_chunks,
+    transcribe_video_file,
+    unlink_asr_cues,
+    write_asr_cues,
+)
 from api.services.knowledge.bases import get_base_by_public_id
 from api.services.knowledge.chunking import is_layout_case_card, split_text
 from api.services.knowledge.classify import (
@@ -20,9 +29,18 @@ from api.services.knowledge.classify import (
     apply_skip_rag_tag,
     classify_kb_document,
     has_skip_rag_tag,
-    should_skip_kb_retrieval,
 )
 from api.services.knowledge.drawings import is_drawing_ext, preview_jpeg_from_file
+from api.services.knowledge.embeddings import get_embedding_client
+from api.services.knowledge.expiry import apply_expiry, expiry_fields
+from api.services.knowledge.parsers import (
+    ExtractResult,
+    _read_text_file,
+    assert_supported,
+    extract_text_from_file,
+    sniff_extension,
+)
+from api.services.knowledge.qdrant_store import get_qdrant_store
 from api.services.knowledge.video_contract import (
     ERR_ASR_EMPTY,
     ERR_ASR_FAILED,
@@ -33,21 +51,6 @@ from api.services.knowledge.video_contract import (
     SUMMARY_EMBED,
     is_video_ext,
 )
-from api.services.knowledge.asr.factory import get_asr_provider
-from api.services.knowledge.asr.pipeline import (
-    build_timed_chunks,
-    transcribe_video_file,
-    unlink_asr_cues,
-    write_asr_cues,
-)
-from api.services.knowledge.embeddings import get_embedding_client
-from api.services.knowledge.parsers import (
-    ExtractResult,
-    assert_supported,
-    extract_text_from_file,
-    sniff_extension,
-)
-from api.services.knowledge.qdrant_store import get_qdrant_store
 from common.config import get_settings
 from common.errors import AppError, ErrorCode
 from common.times import to_epoch_ms
@@ -55,6 +58,8 @@ from db.models.knowledge import KnowledgeBase, KnowledgeDocument
 from db.session import AsyncSessionLocal
 
 logger = logging.getLogger("api.kb.ingest")
+# 保留既有审核过滤入口，检索实现集中在 retrieval。
+_filter_approved_hits = retrieval.filter_approved_hits
 
 
 def short_id(n: int = 10) -> str:
@@ -110,7 +115,13 @@ def write_extracted_text(base_public_id: str, doc_public_id: str, text: str) -> 
     """解析正文旁路落盘，预览/重解析不依赖 Qdrant。"""
     path = resolve_storage_path(_extracted_text_key(base_public_id, doc_public_id))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    temporary = path.with_name(f".{path.name}.{short_id(12)}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        # 同目录原子替换，写入中断时保留上一份完整正文。
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _keep_summary(summary: str | None) -> bool:
@@ -125,7 +136,8 @@ def read_extracted_text(base_public_id: str, doc_public_id: str) -> str | None:
         return None
     if not path.is_file():
         return None
-    raw = path.read_text(encoding="utf-8").strip()
+    # 旧版 TXT 原件与缓存曾共用路径，可能带 BOM 或使用 GBK 编码。
+    raw = _read_text_file(path).strip()
     return raw or None
 
 
@@ -139,7 +151,7 @@ async def _write_upload(upload: UploadFile, dest: Path, *, max_bytes: int) -> tu
     size = 0
     digest = hashlib.sha256()
     try:
-        with dest.open("wb") as fh:
+        with dest.open("xb") as fh:
             while True:
                 chunk = await upload.read(1024 * 1024)
                 if not chunk:
@@ -153,7 +165,9 @@ async def _write_upload(upload: UploadFile, dest: Path, *, max_bytes: int) -> tu
                     )
                 digest.update(chunk)
                 fh.write(chunk)
-    except Exception:
+    except FileExistsError:
+        raise
+    except (Exception, asyncio.CancelledError):
         dest.unlink(missing_ok=True)
         raise
     if size <= 0:
@@ -206,23 +220,29 @@ async def _find_by_content_hash(
 
 
 def _as_duplicate(doc: KnowledgeDocument, *, base_public_id: str) -> dict[str, Any]:
-    setattr(doc, "_base_public_id", base_public_id)
-    setattr(doc, "_duplicate", True)
-    return to_kb_item(doc)
+    return to_kb_item(doc, base_id=base_public_id, duplicate=True)
 
 
-def to_kb_item(doc: KnowledgeDocument) -> dict[str, Any]:
+def to_kb_item(
+    doc: KnowledgeDocument,
+    *,
+    base_id: str | None = None,
+    parent_name: str | None = None,
+    task_id: str | None = None,
+    duplicate: bool = False,
+) -> dict[str, Any]:
+    """响应字段单独传入，避免同一会话重复读取文档时串用上一次的任务或重复标记。"""
     created_ms = to_epoch_ms(doc.created_at)
     file_key = doc.file_key or doc.storage_path
     return {
         **expiry_fields(doc),
         "id": doc.public_id,
-        "baseId": getattr(doc, "_base_public_id", None),
+        "baseId": base_id or getattr(doc, "_base_public_id", None),
         "name": doc.name,
         "source": doc.source,
         "kind": doc.kind,
         "parentId": getattr(doc, "parent_id", None),
-        "parentName": getattr(doc, "_parent_name", None),
+        "parentName": parent_name,
         "fileType": doc.file_type,
         "size": doc.size,
         "url": doc.url,
@@ -241,8 +261,8 @@ def to_kb_item(doc: KnowledgeDocument) -> dict[str, Any]:
         "formulaFallback": bool(getattr(doc, "formula_fallback", False)),
         "reviewStatus": getattr(doc, "review_status", None) or "approved",
         "reviewComment": getattr(doc, "review_comment", None),
-        "taskId": getattr(doc, "_task_id", None),
-        "duplicate": bool(getattr(doc, "_duplicate", False)),
+        "taskId": task_id,
+        "duplicate": duplicate,
         "createdAt": created_ms,
         "createdAtUtc": True,
     }
@@ -284,7 +304,6 @@ async def _enqueue_unindexed_ready(
     pending = still
     if not pending:
         return
-    from api.services.knowledge.queue import enqueue_ingest_task
     from db.models.knowledge import KnowledgeIngestTask
 
     busy_result = await db.execute(
@@ -300,7 +319,7 @@ async def _enqueue_unindexed_ready(
         doc.review_status = "approved"
         doc.status = "parsing"
         doc.summary = doc.summary or "正在写入检索…"
-        await enqueue_ingest_task(db, base=base, doc=doc, force_reextract=False)
+        await queue.enqueue_ingest_task(db, base=base, doc=doc, force_reextract=False)
 
 
 async def list_documents(
@@ -318,13 +337,12 @@ async def list_documents(
     docs = result.scalars().all()
     await _enqueue_unindexed_ready(db, base, list(docs))
     names = {d.public_id: d.name for d in docs}
-    items: list[dict[str, Any]] = []
-    for d in docs:
-        setattr(d, "_base_public_id", base.public_id)
-        pid = getattr(d, "parent_id", None)
-        setattr(d, "_parent_name", names.get(pid) if pid else None)
-        items.append(to_kb_item(d))
-    return items
+    return [
+        to_kb_item(
+            d, base_id=base.public_id, parent_name=names.get(d.parent_id) if d.parent_id else None
+        )
+        for d in docs
+    ]
 
 
 def _normalize_doc_name(name: str) -> str:
@@ -340,9 +358,7 @@ async def find_duplicate_documents(
 ) -> list[dict[str, Any]]:
     """同库内按资料名称（忽略大小写）或 URL 判重。"""
     base = await get_base_by_public_id(db, base_public_id)
-    result = await db.execute(
-        select(KnowledgeDocument).where(KnowledgeDocument.base_id == base.id)
-    )
+    result = await db.execute(select(KnowledgeDocument).where(KnowledgeDocument.base_id == base.id))
     norm_name = _normalize_doc_name(name)
     url_key = (url or "").strip().lower()
     out: list[dict[str, Any]] = []
@@ -351,8 +367,7 @@ async def find_duplicate_documents(
         if not matched and url_key and doc.url:
             matched = doc.url.strip().lower() == url_key
         if matched:
-            setattr(doc, "_base_public_id", base.public_id)
-            out.append(to_kb_item(doc))
+            out.append(to_kb_item(doc, base_id=base.public_id))
     out.sort(key=lambda x: int(x.get("createdAt") or 0), reverse=True)
     return out
 
@@ -386,8 +401,7 @@ async def delete_document_record(
     except Exception as exc:  # noqa: BLE001
         logger.warning("get vector store for deletion failed id=%s: %s", doc.public_id, exc)
         store = None
-    setattr(doc, "_base_public_id", base.public_id)
-    deleted = to_kb_item(doc)
+    deleted = to_kb_item(doc, base_id=base.public_id)
     for item in [*children, doc]:
         if store is not None:
             try:
@@ -402,23 +416,25 @@ async def delete_document_record(
     return deleted
 
 
-async def delete_duplicate_documents(
-    db: AsyncSession,
-    *,
-    base_public_id: str,
-    name: str,
-    url: str | None = None,
+async def finalize_replacements(
+    db: AsyncSession, *, base_public_id: str, candidates: list[dict[str, Any]], item: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    dupes = await find_duplicate_documents(
-        db, base_public_id=base_public_id, name=name, url=url
-    )
+    """新版保存后只清理预检命中的旧记录，不能再按名称查询，否则会删掉新版。"""
+    if not candidates or item.get("duplicate"):
+        return []
+    # 同内容重试可能沿用旧 ID。父文档的删除还会级联删除刚上传的图纸。
+    keep = {item["id"], item.get("parentId")}
     deleted: list[dict[str, Any]] = []
-    for item in dupes:
+    for candidate in candidates:
+        if candidate["id"] in keep:
+            continue
         row = await delete_document_record(
-            db, base_public_id=base_public_id, doc_public_id=str(item["id"])
+            db, base_public_id=base_public_id, doc_public_id=candidate["id"]
         )
         if row:
             deleted.append(row)
+    if deleted:
+        await db.commit()
     return deleted
 
 
@@ -430,16 +446,12 @@ async def ensure_upload_allowed(
     url: str | None = None,
     force: bool = False,
 ) -> list[dict[str, Any]]:
-    """未 force 时同名/同 URL 抛 409；force 时先删旧版再允许上传。"""
-    dupes = await find_duplicate_documents(
-        db, base_public_id=base_public_id, name=name, url=url
-    )
+    """同名或同 URL 默认报冲突。强制覆盖只记录候选，未收到有效新内容前保留旧版。"""
+    dupes = await find_duplicate_documents(db, base_public_id=base_public_id, name=name, url=url)
     if not dupes:
         return []
     if force:
-        return await delete_duplicate_documents(
-            db, base_public_id=base_public_id, name=name, url=url
-        )
+        return dupes
     first = dupes[0]
     hint = f"（{first.get('uploader') or '未知上传者'}）" if first.get("uploader") else ""
     raise AppError(
@@ -459,6 +471,16 @@ def _initial_review_status(*, drawing: bool) -> str:
     return "approved"
 
 
+def _cache_document_text(base_id: str, doc: KnowledgeDocument, text: str) -> None:
+    """保留旧版 TXT 原件的编码和换行，读取时可直接从原件获取正文。"""
+    key = doc.file_key or doc.storage_path
+    if key and resolve_storage_path(key) == resolve_storage_path(
+        _extracted_text_key(base_id, doc.public_id)
+    ):
+        return
+    write_extracted_text(base_id, doc.public_id, text)
+
+
 async def ingest_upload(
     db: AsyncSession,
     *,
@@ -471,7 +493,7 @@ async def ingest_upload(
     parent_id: str | None = None,
     as_attachment: bool | None = None,
 ) -> dict[str, Any]:
-    """落盘原文件。图纸/视频先旁路；其余后台抽字/向量化。"""
+    """先验证服务配置与文件类型，再保存原件。图纸直接就绪，其余随任务入库。"""
     settings = get_settings()
     filename = _safe_upload_name(upload.filename)
     ext = assert_supported(sniff_extension(filename, upload.content_type))
@@ -494,74 +516,79 @@ async def ingest_upload(
     if video:
         get_asr_provider()
     public_id = short_id(12)
-    rel_key = f"knowledge/{base_public_id}/{public_id}.{ext}"
+    # 解析缓存固定使用 {id}.txt，TXT 原件必须有独立的存储路径。
+    suffix = "original.txt" if ext == "txt" else ext
+    rel_key = f"knowledge/{base_public_id}/{public_id}.{suffix}"
     dest = resolve_storage_path(rel_key)
     max_bytes = (
-        int(settings.kb_video_upload_max_bytes)
-        if video
-        else int(settings.kb_upload_max_bytes)
+        int(settings.kb_video_upload_max_bytes) if video else int(settings.kb_upload_max_bytes)
     )
-    _size, digest = await _write_upload(upload, dest, max_bytes=max_bytes)
+    size, digest = await _write_upload(upload, dest, max_bytes=max_bytes)
 
-    existing = await _find_by_content_hash(db, base_id=base.id, digest=digest)
-    if existing is not None:
-        dest.unlink(missing_ok=True)
-        if existing.status == "failed":
-            return await reparse_document(
-                db, base_public_id=base_public_id, doc_public_id=existing.public_id
-            )
-        return _as_duplicate(existing, base_public_id=base.public_id)
-
-    if parent_pid:
-        parent = await _get_doc_in_base(db, base_id=base.id, public_id=parent_pid)
-        if parent is None:
-            dest.unlink(missing_ok=True)
-            raise AppError(ErrorCode.VALIDATION, "parentId 对应的案例文档不存在", status_code=422)
-
-    display_name = (name or "").strip() or Path(filename).stem or filename
-    if drawing:
-        kind = "drawing"
-        summary = "图纸附件（未向量化）"
-        ready = True
-    elif video:
-        kind = KIND_VIDEO
-        summary = SUMMARY_ASR
-        ready = False
-    else:
-        kind = "doc"
-        summary = "正在解析…"
-        ready = False
     doc = KnowledgeDocument(
         public_id=public_id,
         base_id=base.id,
-        name=display_name,
+        name=(name or "").strip() or Path(filename).stem or filename,
         source="file",
-        kind=kind,
+        kind="drawing" if drawing else KIND_VIDEO if video else "doc",
         parent_id=parent_pid,
         file_type=ext,
-        size=dest.stat().st_size,
+        size=size,
         storage_path=rel_key,
         file_key=rel_key,
-        summary=summary,
+        summary="图纸附件（未向量化）" if drawing else SUMMARY_ASR if video else "正在解析…",
         char_count=0,
         chunk_count=0,
         content_hash=digest,
         tags=tag_list,
         uploader=uploader,
-        status="ready" if ready else "parsing",
+        status="ready" if drawing else "parsing",
         review_status=_initial_review_status(drawing=drawing),
         created_by=created_by,
     )
-    db.add(doc)
-    await db.commit()
-    await db.refresh(doc)
-    setattr(doc, "_base_public_id", base.public_id)
-    if not ready:
-        from api.services.knowledge.queue import enqueue_ingest_task
+    return await _register_upload(db, base, doc, dest)
 
-        task = await enqueue_ingest_task(db, base=base, doc=doc)
-        setattr(doc, "_task_id", task.public_id)
-    return to_kb_item(doc)
+
+async def _register_upload(
+    db: AsyncSession, base: KnowledgeBase, doc: KnowledgeDocument, dest: Path
+) -> dict[str, Any]:
+    """查重后一次提交文档和任务。只有提交成功后才唤醒后台。"""
+    # 只有新文档才接管原件。重复上传、父文档不存在或任务创建失败都要回收本次文件。
+    staged = False
+    try:
+        existing = await _find_by_content_hash(db, base_id=base.id, digest=doc.content_hash or "")
+        if existing is not None:
+            if existing.status == "failed":
+                return await reparse_document(
+                    db, base_public_id=base.public_id, doc_public_id=existing.public_id
+                )
+            return _as_duplicate(existing, base_public_id=base.public_id)
+
+        if doc.parent_id:
+            parent = await _get_doc_in_base(db, base_id=base.id, public_id=doc.parent_id)
+            if parent is None:
+                raise AppError(
+                    ErrorCode.VALIDATION, "parentId 对应的案例文档不存在", status_code=422
+                )
+
+        db.add(doc)
+        await db.flush()
+        task = None if doc.kind == "drawing" else queue.stage_ingest_task(db, base=base, doc=doc)
+        await db.flush()
+        staged = True
+    except (Exception, asyncio.CancelledError):
+        await db.rollback()
+        raise
+    finally:
+        if not staged:
+            dest.unlink(missing_ok=True)
+
+    # 文档和任务在同一事务中可见。提交结果未知时保留原件，避免删掉已提交的文件。
+    await db.commit()
+    if task is not None:
+        queue.notify_ingest_worker()
+    await db.refresh(doc)
+    return to_kb_item(doc, base_id=base.public_id, task_id=task.public_id if task else None)
 
 
 def _want_drawing_attachment(
@@ -595,69 +622,65 @@ async def _get_doc_in_base(
     return result.scalar_one_or_none()
 
 
-async def process_uploaded_document(public_id: str, *, force_reextract: bool = False) -> None:
-    """后台：解析（含 OCR）后立刻向量化，上传完成即可检索。"""
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(
-            select(KnowledgeDocument).where(KnowledgeDocument.public_id == public_id)
-        )
-        doc = result.scalar_one_or_none()
-        if doc is None:
-            logger.warning("ingest background: doc missing %s", public_id)
-            return
-        from db.models.knowledge import KnowledgeBase
+async def _base_public_id(db: AsyncSession, base_id: int) -> str:
+    # 处理单个文档只需库标识，加载完整库对象会连带查询所有文档、授权和历史任务。
+    result = await db.execute(select(KnowledgeBase.public_id).where(KnowledgeBase.id == base_id))
+    pid = result.scalar_one_or_none()
+    if not pid:
+        raise AppError(ErrorCode.NOT_FOUND, "knowledge base not found", status_code=404)
+    return str(pid)
 
-        base_row = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == doc.base_id))
-        base = base_row.scalar_one_or_none()
-        base_pid = base.public_id if base else ""
+
+async def process_document(
+    db: AsyncSession, doc: KnowledgeDocument, *, force_reextract: bool = False
+) -> None:
+    """处理一次文档。异常交给任务执行方，最终状态与任务一起提交。"""
+    base_id = await _base_public_id(db, doc.base_id)
+    if doc.kind == "drawing":
+        doc.status = "ready"
+        doc.review_status = "approved"
+        doc.summary = doc.summary or "图纸附件（未向量化）"
+        doc.chunk_count = 0
+        doc.error_msg = None
+        return
+    if doc.kind == KIND_VIDEO or is_video_ext(doc.file_type):
+        await _process_video_document(db, doc, base_id, force_reextract=force_reextract)
+        return
+
+    extracted = await _load_or_extract_text(doc, base_id, prefer_cached=not force_reextract)
+    text = extracted.text
+    apply_expiry(doc, text)
+    if extracted.from_file:
+        _apply_extract_stats(doc, extracted)
+        _cache_document_text(base_id, doc, text)
+    if not _keep_summary(doc.summary):
+        doc.summary = text[:200]
+    doc.char_count = len(text)
+    doc.chunk_count = 0
+    doc.status = "ready"
+    doc.error_msg = None
+    doc.review_status = "approved"
+    await _vectorize_document(db, doc, text, base_public_id=base_id)
+
+
+async def process_uploaded_document(public_id: str, *, force_reextract: bool = False) -> None:
+    """兼容调用方直接按文档 ID 处理。队列通过 process_document 统一提交任务结果。"""
+    async with AsyncSessionLocal() as db:
+        query = select(KnowledgeDocument).where(KnowledgeDocument.public_id == public_id)
+        doc = (await db.execute(query)).scalar_one_or_none()
+        if doc is None:
+            raise AppError(ErrorCode.NOT_FOUND, "document not found", status_code=404)
         try:
-            if (doc.kind or "") == "drawing":
-                doc.status = "ready"
-                doc.review_status = "approved"
-                doc.summary = doc.summary or "图纸附件（未向量化）"
-                doc.chunk_count = 0
-                await db.commit()
-                return
-            if (doc.kind or "") == KIND_VIDEO or is_video_ext(doc.file_type):
-                await _process_video_document(
-                    db, doc, base_pid, force_reextract=force_reextract
-                )
-                await db.commit()
-                logger.info(
-                    "ingest video ready id=%s chunks=%s",
-                    public_id,
-                    doc.chunk_count,
-                )
-                return
-            extracted = await _load_or_extract_text(
-                doc, base_pid, prefer_cached=not force_reextract
-            )
-            text = extracted.text
-            apply_expiry(doc, text)
-            if extracted.from_file:
-                _apply_extract_stats(doc, extracted)
-            if base_pid:
-                write_extracted_text(base_pid, doc.public_id, text)
-            if not _keep_summary(doc.summary):
-                doc.summary = text[:200]
-            doc.char_count = len(text)
-            doc.chunk_count = 0
-            doc.status = "ready"
-            doc.error_msg = None
-            doc.review_status = "approved"
-            await _vectorize_document(db, doc, text)
+            await process_document(db, doc, force_reextract=force_reextract)
             await db.commit()
-            logger.info(
-                "ingest background ready id=%s review=%s ocr_pages=%s",
-                public_id,
-                doc.review_status,
-                doc.ocr_pages,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("ingest background failed id=%s", public_id)
-            doc.status = "failed"
-            doc.error_msg = _error_msg(exc)
-            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            doc = (await db.execute(query.with_for_update())).scalar_one_or_none()
+            if doc is not None and doc.status == "parsing":
+                doc.status = "failed"
+                doc.error_msg = _error_msg(exc)[:500]
+                await db.commit()
+            raise
 
 
 async def _process_video_document(
@@ -723,7 +746,7 @@ async def _process_video_document(
     doc.error_msg = None
     doc.review_status = "approved"
     try:
-        await _vectorize_document(db, doc, text, timed_chunks=timed)
+        await _vectorize_document(db, doc, text, timed_chunks=timed, base_public_id=base_pid)
     except AppError as exc:
         if "too short" in (exc.msg or "").lower():
             raise AppError(ErrorCode.VALIDATION, ERR_ASR_EMPTY, status_code=422) from exc
@@ -746,8 +769,12 @@ async def _load_or_extract_text(
     prefer_cached: bool = True,
 ) -> ExtractResult:
     """有旁路正文则复用（避免向量化失败时再花一次 OCR）；否则从原文件解析。"""
-    cached = read_extracted_text(base_public_id, doc.public_id) if base_public_id else None
-    if prefer_cached and cached:
+    cached = (
+        read_extracted_text(base_public_id, doc.public_id)
+        if prefer_cached and base_public_id
+        else None
+    )
+    if cached:
         return ExtractResult(text=cached, from_file=False)
     key = doc.file_key or doc.storage_path
     if key:
@@ -757,16 +784,12 @@ async def _load_or_extract_text(
             path = None
         if path is not None and path.is_file():
             return await extract_text_from_file(path, ext=doc.file_type)
-    if cached:
-        return ExtractResult(text=cached, from_file=False)
     raise AppError(ErrorCode.VALIDATION, "无原文件且无解析正文，无法重解析", status_code=422)
 
 
 async def fail_stale_parsing_documents() -> int:
     """启动时收回入库队列，并把没有任务的 parsing 文档标失败。"""
-    from api.services.knowledge.queue import reclaim_stale_tasks
-
-    return await reclaim_stale_tasks()
+    return await queue.reclaim_stale_tasks()
 
 
 async def reparse_document(
@@ -775,13 +798,16 @@ async def reparse_document(
     base_public_id: str,
     doc_public_id: str,
 ) -> dict[str, Any]:
-    """失败/已就绪文档重新解析：先删旧向量，再后台入库。"""
+    """重新解析只重置状态并入队。旧缓存保留到解析成功，旧向量在新向量就绪后替换。"""
     base = await get_base_by_public_id(db, base_public_id)
     result = await db.execute(
-        select(KnowledgeDocument).where(
+        select(KnowledgeDocument)
+        .where(
             KnowledgeDocument.public_id == doc_public_id,
             KnowledgeDocument.base_id == base.id,
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     doc = result.scalar_one_or_none()
     if doc is None:
@@ -797,59 +823,30 @@ async def reparse_document(
         doc.chunk_count = 0
         await db.commit()
         await db.refresh(doc)
-        setattr(doc, "_base_public_id", base.public_id)
-        return to_kb_item(doc)
+        return to_kb_item(doc, base_id=base.public_id)
 
-    if (doc.kind or "") == KIND_VIDEO or is_video_ext(doc.file_type):
-        doc.kind = KIND_VIDEO
-        try:
-            get_qdrant_store().delete_by_doc_id(doc.public_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("reparse delete vectors failed id=%s: %s", doc.public_id, exc)
-        unlink_asr_cues(base.public_id, doc.public_id)
-        unlink_stored_file(_extracted_text_key(base.public_id, doc.public_id))
+    video = doc.kind == KIND_VIDEO or is_video_ext(doc.file_type)
+    if video:
         await require_embedding_ready(db)
         get_asr_provider()
-        doc.status = "parsing"
-        doc.review_status = "approved"
-        doc.error_msg = None
-        doc.summary = SUMMARY_ASR
-        doc.chunk_count = 0
-        doc.char_count = 0
-        await db.commit()
-        await db.refresh(doc)
-        setattr(doc, "_base_public_id", base.public_id)
-        from api.services.knowledge.queue import enqueue_ingest_task
-
-        task = await enqueue_ingest_task(db, base=base, doc=doc, force_reextract=True)
-        setattr(doc, "_task_id", task.public_id)
-        return to_kb_item(doc)
-
-    try:
-        get_qdrant_store().delete_by_doc_id(doc.public_id)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("reparse delete vectors failed id=%s: %s", doc.public_id, exc)
-    force_reextract = _has_original_file(doc)
-    if force_reextract:
-        unlink_stored_file(_extracted_text_key(base.public_id, doc.public_id))
+        doc.kind = KIND_VIDEO
+    else:
+        doc.page_count = 0
+        doc.ocr_pages = 0
+        doc.ocr_capped = False
+        doc.formula_fallback = False
     doc.status = "parsing"
     doc.review_status = "approved"
     doc.error_msg = None
-    doc.summary = "正在重新解析…"
+    if not _keep_summary(doc.summary):
+        doc.summary = SUMMARY_ASR if video else "正在重新解析…"
     doc.chunk_count = 0
     doc.char_count = 0
-    doc.page_count = 0
-    doc.ocr_pages = 0
-    doc.ocr_capped = False
-    doc.formula_fallback = False
-    await db.commit()
+    task = await queue.enqueue_ingest_task(
+        db, base=base, doc=doc, force_reextract=video or _has_original_file(doc)
+    )
     await db.refresh(doc)
-    setattr(doc, "_base_public_id", base.public_id)
-    from api.services.knowledge.queue import enqueue_ingest_task
-
-    task = await enqueue_ingest_task(db, base=base, doc=doc, force_reextract=force_reextract)
-    setattr(doc, "_task_id", task.public_id)
-    return to_kb_item(doc)
+    return to_kb_item(doc, base_id=base.public_id, task_id=task.public_id)
 
 
 async def attach_document(
@@ -869,6 +866,7 @@ async def attach_document(
         raise AppError(ErrorCode.CONFLICT, "文档正在解析，请稍候", status_code=409)
 
     parent_pid = (parent_id or "").strip() or None
+    parent = None
     if parent_pid:
         if parent_pid == doc.public_id:
             raise AppError(ErrorCode.VALIDATION, "不能挂到自己", status_code=422)
@@ -903,11 +901,7 @@ async def attach_document(
     doc.parent_id = parent_pid
     await db.commit()
     await db.refresh(doc)
-    setattr(doc, "_base_public_id", base.public_id)
-    if parent_pid:
-        parent = await _get_doc_in_base(db, base_id=base.id, public_id=parent_pid)
-        setattr(doc, "_parent_name", parent.name if parent is not None else None)
-    return to_kb_item(doc)
+    return to_kb_item(doc, base_id=base.public_id, parent_name=parent.name if parent else None)
 
 
 async def ingest_text(
@@ -945,7 +939,7 @@ async def ingest_text(
     if existing is not None and existing.status != "failed":
         return _as_duplicate(existing, base_public_id=base.public_id)
     if existing is not None and existing.status == "failed":
-        write_extracted_text(base.public_id, existing.public_id, text)
+        _cache_document_text(base.public_id, existing, text)
         return await reparse_document(
             db, base_public_id=base_public_id, doc_public_id=existing.public_id
         )
@@ -982,22 +976,12 @@ async def ingest_text(
     await db.flush()
 
     try:
-        write_extracted_text(base.public_id, public_id, text)
-        if kind == "drawing":
-            doc.status = "ready"
-            doc.review_status = "approved"
-            doc.summary = text[:200]
-            doc.char_count = len(text)
-            doc.chunk_count = 0
-            doc.error_msg = None
-        else:
-            doc.summary = text[:200]
-            doc.char_count = len(text)
-            doc.chunk_count = 0
-            doc.status = "ready"
-            doc.review_status = "approved"
-            doc.error_msg = None
-            await _vectorize_document(db, doc, text)
+        _cache_document_text(base.public_id, doc, text)
+        doc.status = "ready"
+        doc.review_status = "approved"
+        doc.error_msg = None
+        if kind != "drawing":
+            await _vectorize_document(db, doc, text, base_public_id=base.public_id)
     except Exception as exc:  # noqa: BLE001
         doc.status = "failed"
         doc.error_msg = _error_msg(exc)
@@ -1009,8 +993,7 @@ async def ingest_text(
 
     await db.commit()
     await db.refresh(doc)
-    setattr(doc, "_base_public_id", base.public_id)
-    return to_kb_item(doc)
+    return to_kb_item(doc, base_id=base.public_id)
 
 
 def _apply_skip_rag(doc: KnowledgeDocument, reason: str) -> None:
@@ -1023,15 +1006,36 @@ def _apply_skip_rag(doc: KnowledgeDocument, reason: str) -> None:
         doc.summary = (reason or "未向量化，检索将跳过")[:200]
 
 
-def _defer_vectorization(doc: KnowledgeDocument, text: str, base_public_id: str, exc: Exception) -> None:
-    """Keep parsed content usable and eligible for the existing reindex paths."""
-    write_extracted_text(base_public_id, doc.public_id, text)
+def _defer_vectorization(
+    doc: KnowledgeDocument, text: str, base_public_id: str, exc: Exception
+) -> None:
+    """向量库不可用时保留完整正文，允许稍后补索引。"""
+    _cache_document_text(base_public_id, doc, text)
     doc.char_count = len(text.strip())
     doc.chunk_count = 0
     doc.status = "ready"
-    doc.error_msg = ("待向量化：向量库暂不可用，原文件和解析正文已保留，恢复后请重新索引。"
-                     + _error_msg(exc))[:500]
+    doc.error_msg = (
+        "待向量化：向量库暂不可用，原文件和解析正文已保留，恢复后请重新索引。" + _error_msg(exc)
+    )[:500]
     logger.warning("vectorization deferred id=%s: %s", doc.public_id, exc)
+
+
+def _timed_payload(pieces: list[TimedChunk]) -> tuple[list[str], list[dict[str, int]] | None]:
+    """字幕过滤空白时同步过滤时间戳，防止检索定位到错误的视频片段。"""
+    chunks: list[str] = []
+    metadata: list[dict[str, int]] = []
+    for piece in pieces:
+        content = (piece.content or "").strip()
+        if not content:
+            continue
+        row: dict[str, int] = {}
+        if piece.start_ms is not None:
+            row["startMs"] = int(piece.start_ms)
+        if piece.end_ms is not None:
+            row["endMs"] = int(piece.end_ms)
+        chunks.append(content)
+        metadata.append(row)
+    return chunks, metadata if any(metadata) else None
 
 
 async def _vectorize_document(
@@ -1039,10 +1043,10 @@ async def _vectorize_document(
     doc: KnowledgeDocument,
     text: str,
     *,
-    timed_chunks: list | None = None,
+    base_public_id: str | None = None,
+    timed_chunks: list[TimedChunk] | None = None,
 ) -> bool | None:
-    """Return False only when vector storage is deferred; caller owns commit."""
-    from db.models.knowledge import KnowledgeBase
+    """仅向量存储延迟时返回 False，具体事务由调用方提交。"""
 
     cleaned = text.strip()
     if len(cleaned) < 4:
@@ -1055,51 +1059,21 @@ async def _vectorize_document(
         except Exception as exc:  # noqa: BLE001
             logger.warning("skip-rag delete vectors failed id=%s: %s", doc.public_id, exc)
         _apply_skip_rag(doc, verdict.reason)
-        return
+        return None
 
     if has_skip_rag_tag(doc.tags):
         doc.tags = [str(t) for t in (doc.tags or []) if str(t).strip() != TAG_BID_FOREIGN]
 
-    result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == doc.base_id))
-    base = result.scalar_one_or_none()
-    if base is None:
-        raise AppError(ErrorCode.NOT_FOUND, "knowledge base not found", status_code=404)
+    base_public_id = base_public_id or await _base_public_id(db, doc.base_id)
 
-    meta: list[dict[str, Any]] | None = None
-    if timed_chunks:
-        pieces = [c for c in timed_chunks if getattr(c, "content", None)]
-        chunks = [str(c.content).strip() for c in pieces if str(c.content).strip()]
-        meta = []
-        for c in pieces:
-            if not str(c.content).strip():
-                continue
-            row: dict[str, Any] = {}
-            if getattr(c, "start_ms", None) is not None:
-                row["startMs"] = int(c.start_ms)
-            if getattr(c, "end_ms", None) is not None:
-                row["endMs"] = int(c.end_ms)
-            meta.append(row)
-        if not any(row for row in meta):
-            meta = None
-    elif (doc.kind or "") == KIND_VIDEO:
-        rebuilt = build_timed_chunks(
-            cleaned, base_public_id=base.public_id, doc_public_id=doc.public_id
+    if not timed_chunks and doc.kind == KIND_VIDEO:
+        timed_chunks = build_timed_chunks(
+            cleaned, base_public_id=base_public_id, doc_public_id=doc.public_id
         )
-        chunks = [c.content for c in rebuilt if c.content.strip()]
-        meta = []
-        for c in rebuilt:
-            if not c.content.strip():
-                continue
-            row = {}
-            if c.start_ms is not None:
-                row["startMs"] = int(c.start_ms)
-            if c.end_ms is not None:
-                row["endMs"] = int(c.end_ms)
-            meta.append(row)
-        if not any(row for row in meta):
-            meta = None
+    if timed_chunks is not None:
+        chunks, meta = _timed_payload(timed_chunks)
     else:
-        chunks = split_text(cleaned)
+        chunks, meta = split_text(cleaned), None
 
     if not chunks:
         raise AppError(ErrorCode.VALIDATION, "content too short after chunk", status_code=422)
@@ -1107,15 +1081,17 @@ async def _vectorize_document(
     try:
         store = get_qdrant_store()
     except Exception as exc:  # noqa: BLE001
-        _defer_vectorization(doc, text, base.public_id, exc)
+        _defer_vectorization(doc, text, base_public_id, exc)
         return False
     embedder = await get_embedding_client(db)
     vectors = await embedder.embed_documents(chunks)
+    if len(vectors) != len(chunks) or not all(vectors):
+        raise AppError(ErrorCode.INTERNAL, "分块与向量数量不一致或存在空向量", status_code=500)
     try:
         store.delete_by_doc_id(doc.public_id)
         store.upsert_chunks(
             public_id=doc.public_id,
-            kb_id=base.public_id,
+            kb_id=base_public_id,
             name=doc.name,
             source=doc.source,
             tags=doc.tags if isinstance(doc.tags, list) else [],
@@ -1124,7 +1100,7 @@ async def _vectorize_document(
             chunk_meta=meta,
         )
     except Exception as exc:  # noqa: BLE001
-        _defer_vectorization(doc, text, base.public_id, exc)
+        _defer_vectorization(doc, text, base_public_id, exc)
         return False
     doc.char_count = len(cleaned)
     doc.chunk_count = len(chunks)
@@ -1132,6 +1108,7 @@ async def _vectorize_document(
         doc.summary = cleaned[:200]
     doc.status = "ready"
     doc.error_msg = None
+    return None
 
 
 async def get_document_preview(
@@ -1152,7 +1129,6 @@ async def get_document_preview(
     if doc is None:
         raise AppError(ErrorCode.NOT_FOUND, "document not found", status_code=404)
 
-    setattr(doc, "_base_public_id", base.public_id)
     chunks: list[dict[str, Any]] = []
     try:
         chunks = get_qdrant_store().list_chunks_by_doc_id(doc_public_id)
@@ -1174,7 +1150,7 @@ async def get_document_preview(
         content = ""
 
     return {
-        "item": to_kb_item(doc),
+        "item": to_kb_item(doc, base_id=base.public_id),
         "chunks": chunks,
         "content": content,
         "truncated": truncated,
@@ -1293,15 +1269,7 @@ async def search_chunks(
     company_scoped: bool = False,
 ) -> list[dict[str, Any]]:
     from api.services.knowledge.access import is_company_tender_library_id
-    from api.services.knowledge.rerank import (
-        compact_search_query,
-        extract_lookup_needles,
-        filter_unrelated_tender_hits,
-        filter_weak_hits,
-        hybrid_rerank,
-        restrict_slot_hits,
-        restrict_topic_hits,
-    )
+    from api.services.knowledge.rerank import compact_search_query
 
     q = compact_search_query(query)
     if not q:
@@ -1316,104 +1284,19 @@ async def search_chunks(
             return []
         company_ids = []
 
-    settings = get_settings()
     embedder = await get_embedding_client(db)
     vector = await embedder.embed_query(q)
-    store = get_qdrant_store()
-
-    mult = max(1, int(settings.kb_search_candidate_multiplier or 1))
-    candidate_k = max(top_k, top_k * mult)
-    hits = store.search(
+    return await retrieval.retrieve_chunks(
+        db,
+        get_qdrant_store(),
+        query=q,
         vector=vector,
-        top_k=candidate_k,
+        top_k=top_k,
         min_score=min_score,
         kb_id=kb_id,
         kb_ids=kb_ids,
+        company_ids=company_ids,
     )
-    needles = extract_lookup_needles(q)
-    if needles:
-        lexical = store.search_text_contains(
-            needles=needles,
-            kb_id=kb_id,
-            kb_ids=kb_ids,
-            limit=max(8, top_k),
-        )
-        merged: dict[tuple[str, int], dict[str, Any]] = {}
-        for item in [*lexical, *hits]:
-            key = (str(item.get("doc_id") or ""), int(item.get("chunk_index") or 0))
-            prev = merged.get(key)
-            if prev is None or float(item.get("score") or 0) > float(prev.get("score") or 0):
-                merged[key] = item
-        hits = list(merged.values())
-    hits = await _filter_approved_hits(db, hits, company_ids=company_ids)
-    ranked = hybrid_rerank(
-        q,
-        hits,
-        top_k=top_k,
-        keyword_weight=float(settings.kb_search_keyword_weight),
-    )
-    ranked = filter_weak_hits(
-        ranked,
-        floor=float(settings.kb_score_floor),
-        keep_ratio=float(settings.kb_keep_ratio),
-    )
-    ranked = await _fill_chunk_names(db, ranked)
-    ranked = restrict_topic_hits(q, ranked)
-    ranked = restrict_slot_hits(q, ranked)
-    ranked = filter_unrelated_tender_hits(q, ranked)
-    window = int(settings.kb_neighbor_window or 0)
-    if window > 0 and ranked:
-        try:
-            neighbors = store.fetch_neighbor_chunks(ranked, window=window)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("neighbor expand failed: %s", exc)
-            neighbors = []
-        neighbors = await _filter_approved_hits(db, neighbors, company_ids=company_ids)
-        merged_neighbors: dict[tuple[str, int], dict[str, Any]] = {}
-        for item in [*ranked, *neighbors]:
-            key = (str(item.get("doc_id") or ""), int(item.get("chunk_index") or 0))
-            prev = merged_neighbors.get(key)
-            if prev is None or float(item.get("score") or 0) > float(prev.get("score") or 0):
-                merged_neighbors[key] = item
-        ranked = sorted(
-            merged_neighbors.values(),
-            key=lambda x: float(x.get("score") or 0.0),
-            reverse=True,
-        )[: max(top_k + window * 2, top_k)]
-    return await _fill_chunk_names(db, ranked)
-
-
-async def _filter_approved_hits(
-    db: AsyncSession, hits: list[dict[str, Any]], *, company_ids: list[str] | None = None
-) -> list[dict[str, Any]]:
-    from api.services.knowledge.access import COMPANY_TENDER_LIB_PREFIX
-
-    ids = [str(h.get("doc_id") or "").strip() for h in hits]
-    ids = [x for x in ids if x]
-    if not ids:
-        return hits
-    result = await db.execute(
-        select(KnowledgeDocument.public_id, KnowledgeDocument.tags).join(
-            KnowledgeBase, KnowledgeDocument.base_id == KnowledgeBase.id
-        ).where(
-            KnowledgeDocument.public_id.in_(ids),
-            KnowledgeDocument.status == "ready",
-            KnowledgeDocument.review_status == "approved",
-            (~KnowledgeBase.public_id.startswith(COMPANY_TENDER_LIB_PREFIX))
-            | ((KnowledgeBase.status == "active") & KnowledgeBase.public_id.in_(company_ids or [])),
-        )
-    )
-    allowed = {
-        str(pid)
-        for pid, tags in result.all()
-        if not has_skip_rag_tag(tags)
-    }
-    return [
-        h
-        for h in hits
-        if str(h.get("doc_id") or "").strip() in allowed
-        and not has_skip_rag_tag(h.get("tags"))
-    ]
 
 
 async def search_knowledge_docs(
@@ -1436,119 +1319,14 @@ async def search_knowledge_docs(
         kb_id=kb_id,
         kb_ids=kb_ids,
     )
-    docs = await _collapse_hits_to_docs(db, hits, max_docs=doc_k)
-    await _attach_case_drawings(db, docs, max_images=max(0, min(int(max_drawings), 2)))
-    return docs
-
-
-async def _collapse_hits_to_docs(
-    db: AsyncSession, hits: list[dict[str, Any]], *, max_docs: int
-) -> list[dict[str, Any]]:
-    ordered: list[str] = []
-    best: dict[str, float] = {}
-    pieces: dict[str, list[str]] = {}
-    kb_of: dict[str, str] = {}
-    name_of: dict[str, str] = {}
-    for h in hits:
-        pid = str(h.get("doc_id") or "").strip()
-        if not pid:
-            continue
-        if pid not in best:
-            ordered.append(pid)
-            best[pid] = 0.0
-            pieces[pid] = []
-        best[pid] = max(best[pid], float(h.get("score") or 0.0))
-        text = str(h.get("content") or "").strip()
-        if text:
-            pieces[pid].append(text)
-        if h.get("kb_id"):
-            kb_of[pid] = str(h.get("kb_id"))
-        if h.get("name"):
-            name_of[pid] = str(h.get("name"))
-    if not ordered:
-        return []
-    result = await db.execute(
-        select(KnowledgeDocument).where(KnowledgeDocument.public_id.in_(ordered))
+    return await retrieval.resolve_cases(
+        db,
+        hits,
+        max_docs=doc_k,
+        max_images=max(0, min(int(max_drawings), 2)),
+        load_text=read_extracted_text,
+        preview_drawing=_preview_drawing_bytes,
     )
-    rows = {d.public_id: d for d in result.scalars().all()}
-    out: list[dict[str, Any]] = []
-    for pid in ordered:
-        if len(out) >= max_docs:
-            break
-        doc = rows.get(pid)
-        if doc is not None and (doc.kind or "") == "drawing":
-            continue
-        if doc is not None and has_skip_rag_tag(doc.tags):
-            continue
-        kb_id = kb_of.get(pid) or ""
-        sidecar = read_extracted_text(kb_id, pid) if kb_id else None
-        if sidecar and (is_layout_case_card(sidecar) or len(sidecar) <= 4000):
-            content = sidecar
-        elif sidecar:
-            content = sidecar[:4000]
-        else:
-            content = "\n\n".join(pieces.get(pid) or [])
-        if not content.strip():
-            continue
-        title = (doc.name if doc is not None else None) or name_of.get(pid) or "未命名资料"
-        if should_skip_kb_retrieval(
-            name=title,
-            content=content,
-            tags=doc.tags if doc is not None else None,
-        ):
-            continue
-        out.append(
-            {
-                "doc_id": pid,
-                "name": (doc.name if doc is not None else None) or name_of.get(pid) or "未命名资料",
-                "content": content,
-                "score": best.get(pid) or 0.0,
-                "kind": (doc.kind if doc is not None else "doc") or "doc",
-                "kb_id": kb_id,
-                "images": [],
-            }
-        )
-    return out
-
-
-async def _attach_case_drawings(
-    db: AsyncSession, cases: list[dict[str, Any]], *, max_images: int
-) -> None:
-    if max_images <= 0 or not cases:
-        return
-    from api.services.ai.chat_images import blobs_to_state_images
-
-    used = 0
-    for case in cases:
-        case["images"] = []
-        if used >= max_images:
-            continue
-        children = await _list_child_drawings(db, parent_id=str(case.get("doc_id") or ""))
-        for child in children:
-            if used >= max_images:
-                break
-            blob = _preview_drawing_bytes(child)
-            if not blob:
-                continue
-            imgs = blobs_to_state_images([("image/jpeg", blob)])
-            case["images"].extend(imgs)
-            used += 1
-
-
-async def _list_child_drawings(db: AsyncSession, *, parent_id: str) -> list[KnowledgeDocument]:
-    pid = (parent_id or "").strip()
-    if not pid:
-        return []
-    result = await db.execute(
-        select(KnowledgeDocument)
-        .where(
-            KnowledgeDocument.parent_id == pid,
-            KnowledgeDocument.kind == "drawing",
-            KnowledgeDocument.status == "ready",
-        )
-        .order_by(KnowledgeDocument.created_at.asc())
-    )
-    return list(result.scalars().all())
 
 
 def _preview_drawing_bytes(doc: KnowledgeDocument) -> bytes | None:
@@ -1579,79 +1357,3 @@ async def delete_document(
     await db.commit()
     items = await list_documents(db, base_public_id=base_public_id)
     return {"items": items, "deleted": deleted}
-
-
-_PREVIEW_IMAGE = frozenset({"png", "jpg", "jpeg", "webp", "gif", "bmp"})
-_PREVIEW_VIDEO = frozenset({"mp4", "webm"})
-
-
-def _chunk_preview_kind(file_type: str | None, *, has_file: bool) -> str:
-    if not has_file:
-        return ""
-    ext = (file_type or "").lower().lstrip(".")
-    if ext == "pdf":
-        return "pdf"
-    if ext in _PREVIEW_IMAGE:
-        return "image"
-    if ext in _PREVIEW_VIDEO:
-        return "video"
-    return "file"
-
-
-async def _fill_chunk_names(
-    db: AsyncSession, hits: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """用 MySQL 资料名称覆盖/补全 Qdrant payload，聊天引用才带得上名字。"""
-    ids = [str(h.get("doc_id") or "").strip() for h in hits]
-    ids = [x for x in ids if x]
-    if not ids:
-        return hits
-    result = await db.execute(
-        select(
-            KnowledgeDocument.public_id,
-            KnowledgeDocument.name,
-            KnowledgeDocument.file_type,
-            KnowledgeDocument.file_key,
-            KnowledgeDocument.storage_path,
-            KnowledgeDocument.tags,
-            KnowledgeDocument.kind,
-        ).where(KnowledgeDocument.public_id.in_(ids))
-    )
-    rows = {
-        str(pid): (
-            name,
-            (ft or "").strip().lower(),
-            bool((file_key or storage_path or "").strip()),
-            tags if isinstance(tags, list) else [],
-            (kind or "").strip().lower(),
-        )
-        for pid, name, ft, file_key, storage_path, tags, kind in result.all()
-    }
-    out: list[dict[str, Any]] = []
-    for h in hits:
-        item = dict(h)
-        pid = str(item.get("doc_id") or "").strip()
-        name, ft, has_file, tags, kind = rows.get(pid, ("", "", False, [], ""))
-        if name:
-            item["name"] = name
-        elif not str(item.get("name") or "").strip():
-            item["name"] = "未命名资料"
-        item["file_type"] = ft or str(item.get("file_type") or "")
-        item["has_file"] = has_file
-        if kind:
-            item["kind"] = kind
-        item["preview_kind"] = _chunk_preview_kind(item["file_type"], has_file=has_file)
-        if item.get("startMs") is not None:
-            try:
-                item["startMs"] = int(item["startMs"])
-            except (TypeError, ValueError):
-                item.pop("startMs", None)
-        if item.get("endMs") is not None:
-            try:
-                item["endMs"] = int(item["endMs"])
-            except (TypeError, ValueError):
-                item.pop("endMs", None)
-        if not item.get("tags") and tags:
-            item["tags"] = tags
-        out.append(item)
-    return out

@@ -1,53 +1,27 @@
 """原始 Word 章节目录与只读切片，独立于脱敏检索索引。"""
 
 from io import BytesIO
-from pathlib import Path
 
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
-from api.services.tenders.bid_archive import _files_of, chapter_ranges
+from api.services.tenders import record_access
+from api.services.tenders.history_source import (
+    chapter_ranges,
+    source_files,
+)
+from api.services.tenders.history_source import (
+    source_chapters as source_chapters,
+)
+from api.services.tenders.record_policy import assert_owner_or_admin
+from api.services.tenders.volume_rules import slot_volume
 from common.errors import AppError, ErrorCode
 
 
-def source_files(row) -> list[tuple[str, Path]]:
-    from api.services.tenders.assets import tenders_output_dir
-
-    root = tenders_output_dir()
-    source = (row.brief_json or {}).get("_historySource")
-    pairs = [("", source)] if source else _files_of(row, None)
-    return [
-        (vol, root / name)
-        for vol, name in pairs
-        if name and Path(name).name == name and (root / name).is_file()
-    ]
-
-
-def source_chapters(row) -> list[dict]:
-    from api.services.tenders.categories import slot_volume
-
-    out = []
-    for volume, path in source_files(row):
-        for title, start, _end in chapter_ranges(Document(str(path))):
-            out.append(
-                {
-                    "volume": volume or slot_volume("", title),
-                    "title": title[:40],
-                    "displayTitle": title,
-                    "docId": "",
-                    "previewKey": str(start),
-                }
-            )
-    return out
-
-
 async def preview_chapter(db, record_id: str, title: str, volume: str, key: str, *, user, admin):
-    from api.services.tenders.records import _assert_owner_or_admin, _get_row
-
-    row = await _get_row(db, record_id)
-    _assert_owner_or_admin(row, user, admin=admin)
-    from api.services.tenders.categories import slot_volume
+    row = await record_access.get_record_row(db, record_id)
+    assert_owner_or_admin(row, user, admin=admin)
 
     for vol, path in source_files(row):
         doc = Document(str(path))

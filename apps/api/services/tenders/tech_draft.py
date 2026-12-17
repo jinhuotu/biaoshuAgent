@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from api.services.tenders.prompts import get_prompt
-
 import logging
 import re
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.services.tenders.categories import PENDING_DRAFT, PENDING_FACT, is_tech_chapter_kind
+from api.services.tenders.history_text import HIST_BASE_ID, sanitize_text
 from api.services.tenders.outline import ensure_tech_chapters, hydrate_tech_excerpts
+from api.services.tenders.prompts import get_prompt
 from api.services.tenders.schema import BidBrief, DeviationLine, OutlineItem
+from api.services.tenders.tech_text import PENDING_DRAFT, PENDING_FACT, is_tech_chapter_kind
+from api.services.tenders.technical_scoring import is_scoring, separate_scorecard
 
 logger = logging.getLogger("api.tenders.tech_draft")
 
@@ -54,7 +55,7 @@ def scores_for(item: OutlineItem, brief: BidBrief) -> list[str]:
     title = compact(item.title)
     out: list[str] = []
     for req in brief.bidRequirements or []:
-        if (req.category or "").strip().lower() != "scoring" and req.scoreWeight is None:
+        if not is_scoring(req):
             continue
         blob = compact(f"{req.text}{req.targetTitle}{req.targetKind}")
         if req.targetKind in {"tech_plan", "tech_chapter"} or _overlap(title, blob):
@@ -168,8 +169,6 @@ def rank_past_hits(hits, verdicts: dict | None = None) -> tuple[list[str], list[
 def scrub_fragment(text: str, brief: BidBrief | None) -> str:
     if not text or brief is None:
         return text or ""
-    from api.services.tenders.bid_archive import sanitize_text
-
     text = sanitize_text(text, brief)
     needles = []
     for raw in (brief.projectName, brief.tenderNo, brief.tenderer):
@@ -227,8 +226,6 @@ def pick_library_lines(item: OutlineItem, scores: list[str], bundles: list | Non
 
 
 def _hist_ids(kb_ids: list[str] | None) -> list[str]:
-    from api.services.tenders.bid_archive import HIST_BASE_ID
-
     ids: list[str] = []
     for raw in kb_ids or []:
         text = str(raw).strip()
@@ -533,15 +530,7 @@ async def draft_tech(
     catalog_facts=None,
 ) -> tuple[BidBrief, list[str]]:
     notes: list[str] = []
-    from api.services.tenders.gen_tech_plan import _is_scoring, _scorecard
-
-    scoring=[r for r in brief.bidRequirements if _is_scoring(r)]
-    scoring_text={compact(r.text) for r in scoring}
-    checks=[d for d in brief.deviationLines if compact(d.requirement) in scoring_text]
-    brief=brief.model_copy(update={
-        'techScorecard':_scorecard(scoring,[i.title for i in brief.outlineItems],checks),
-        'deviationLines':[d for d in brief.deviationLines if compact(d.requirement) not in scoring_text],
-    })
+    brief = separate_scorecard(brief, brief.bidRequirements)
     items = hydrate_tech_excerpts(list(brief.outlineItems or []))
     if not item_id:
         items = ensure_tech_chapters(items, brief)

@@ -182,6 +182,16 @@ def title_canon(text: str) -> tuple[int, str]:
     return 0, ""
 
 
+def technical_title_key(text: str) -> str:
+    """技术包和正文按同一规则消除标题标点，保留原始编号。"""
+    return re.sub(r'[^\w\u4e00-\u9fff]', '', str(text)).casefold()
+
+
+def technical_chapter_key(value: str) -> str:
+    """匹配章节和进度表归属时忽略目录前缀，恢复原件样式时保留前缀。"""
+    return technical_title_key(peel_toc_lead(str(value or "")))
+
+
 def peel_toc_lead(text: str) -> str:
     raw = (text or "").strip()
     peeled = _TOC_LEAD.sub("", raw).strip(" ：:、.")
@@ -374,7 +384,7 @@ def apply_volume_format(doc, spec: VolumeFormat, *, where: str = "副本", prese
             f" 左{spec.marginLeftCm:g} 右{spec.marginRightCm:g}cm"
         )
     if spec.fontSet or spec.bodySizeSet:
-        from api.services.tenders.document import is_word_heading
+        from api.services.tenders.word_structure import is_word_heading
 
         paragraphs = [
             para for para in doc.paragraphs
@@ -891,4 +901,3 @@ def apply_anonymous_tech_format(doc, brief, *, line_spacing_pt: float = 28.0) ->
 
     notes.append("已应用暗标硬格式：宋体四号常规、行距固定值、无加粗斜体下划线、无页眉页脚")
     return notes
-

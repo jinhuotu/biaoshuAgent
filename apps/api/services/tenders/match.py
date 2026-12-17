@@ -2,99 +2,24 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
 import re
+from functools import lru_cache
 from typing import Any
 
-from api.services.tenders.placeholders import normalize_slot_keys
+from api.services.document_rules.materials import (
+    compact_title,
+    material_kinds,
+    normalize_material_title,
+)
+from api.services.tenders import material_identity
+from api.services.tenders.material_content import material_content_check as material_content_check
+from api.services.tenders.material_identity import material_key, material_sources, standard_material_key
+from api.services.tenders.material_slots import normalize_slot_keys
 from api.services.tenders.schema import PlaceholderItem
 
-_COMPACT = re.compile(r"[\s/（）()【】\[\]:：·,，。、\-—_]+")
-# 邀请书常写全称，资料库是短名；同族才复用，避免拿身份证去顶信用截图。
-_KIND_PHRASES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "credit",
-        (
-            "信用中国",
-            "国家企业信用信息公示系统",
-            "公示系统",
-            "企业查询",
-            "信用报告",
-            "重大税收违法",
-            "失信被执行人",
-            "信用信息公示",
-            "企业信息公示",
-            "股东及出资信息",
-            "公共信用信息报告",
-            "企业信用查询",
-            "失信查询",
-            "信用截图",
-            "信用查询",
-            "无不良记录截图",
-        ),
-    ),
-    ("id_legal", ("法定代表人身份证", "法人身份证", "法人代表身份证")),
-    ("identity", ("身份证",)),
-    (
-        "id_agent",
-        (
-            "授权代理人身份证",
-            "委托代理人身份证",
-            "授权委托人身份证",
-            "委托人身份证",
-            "被授权人身份证",
-            "代理人身份证",
-        ),
-    ),
-    ("license", ("营业执照",)),
-    ("bank_permit", ("开户许可", "开户许可证", "基本账户", "基本户")),
-    ("iso", ("iso", "质量体系", "管理体系认证", "体系认证证书", "体系证书")),
-    ("qualification", ("企业资质", "施工资质", "投标人资质", "资质证书")),
-    ("safety", ("安全生产许可证", "安全生产许可")),
-    ("bond", ("投标保证金", "保证金缴存", "保证金回单")),
-    ("finance", ("财务审计", "审计报告", "完税证明", "财务报表", "财务报告", "财务状况")),
-    ("social", ("社保缴纳", "社保缴费", "社保证明")),
-    ("perf", ("类似业绩", "类似项目", "合同及发票", "业绩证明", "业绩合同", "同类业绩", "业绩文件", "业绩一览表")),
-    ("product", ("检测报告", "型式试验", "3c认证", "ccc认证", "3c", "型号证明", "产品合格证")),
-    ("seal", ("签章页", "盖章页")),
-    ("commitment", ("承诺书", "承诺函", "无违法", "无行贿")),
-)
-
-
-def compact_title(text: str) -> str:
-    return _COMPACT.sub("", normalize_material_title(text)).casefold()
-
-
-def normalize_material_title(text: str, *, fold_case: bool = True) -> str:
-    """Strip numbering and annotations while retaining a standalone main name."""
-    value = re.sub(r'\s+', '', str(text or ''))
-    number_prefix = (
-        r'^(?:(?:第[零〇一二三四五六七八九十百千\d]+[章节])'
-        r'|(?:[（(][零〇一二三四五六七八九十百千\d]+[）)])'
-        r'|(?:[零〇一二三四五六七八九十百千]+[、.．])'
-        r'|(?:\d+(?:[.．]\d+)*[、.．）)])|(?:[A-Za-z][.．、]))+'
-    )
-    value = re.sub(number_prefix, '', value)
-    value = re.sub(r'(?:等材料|等资料|等)$', '', value)
-    original = value
-    while re.search(r'[（(【\[「][^（）()【】\[\]「」]*[）)】\]」]', value):
-        value = re.sub(r'[（(【\[「][^（）()【】\[\]「」]*[）)】\]」]', '', value)
-    if not value.strip('：:，,。；;'):
-        descriptions = re.findall(r'[（(【\[「]([^（）()【】\[\]「」]*)[）)】\]」]', original)
-        value = next((part for part in descriptions if part and not re.match(r'^(?:如有|若|如果|如非)', part)), '')
-    value = re.sub(r'[【】\[\]「」（）()]', '', value)
-    value = re.sub(r'(?:等材料|等资料|等)$', '', value).strip('：:，,。；;')
-    return value.casefold() if fold_case else value
-
-
-_MATERIAL_SOURCES = (
-    ('enterprise_registry', r'国家企业信用信息公示|公示系统|企业信息公示|股东|投资人信息|企业查询'),
-    ('credit_china', r'信用中国|信用报告|失信|重大税收违法'),
-)
-
-
-def material_sources(text: str) -> frozenset[str]:
-    return frozenset(name for name, pattern in _MATERIAL_SOURCES if re.search(pattern, text or ''))
+# 兼容标书组卷、分类和附件匹配已有的调用。
+_kind_hits = material_kinds
+_MATERIAL_SOURCES = material_identity.MATERIAL_SOURCES
 
 
 def material_request_title(title: str, evidence: str = '') -> str:
@@ -213,7 +138,6 @@ def attachment_catalog_item(request: PlaceholderItem, catalog: list[PlaceholderI
     if request.title == "相关证明材料":
         return None
     catalog = [item for item in catalog if not material_match_rejection(request.title, request.hint, item)]
-    from api.services.tenders.material_identity import standard_material_key
     standard = standard_material_key(request)
     if standard:
         found = next((item for item in catalog if item.key == standard), None)
@@ -249,72 +173,6 @@ def _titles_loosely_match(left: str, right: str) -> bool:
         if i < len(shorter) and ch == shorter[i]:
             i += 1
     return i == len(shorter)
-
-
-@lru_cache(maxsize=8192)
-def _kind_hits(text: str) -> set[str]:
-    # Evidence may enclose the entire material requirement in brackets.
-    # Remove delimiters here, keeping their contents for category recognition.
-    text = re.sub(r'(?:不要|不得|禁止)(?:用|拿)[^。；;]*(?:顶替|替代)', '', text or '')
-    n = _COMPACT.sub('', text).casefold()
-    if len(n) < 4:
-        return set()
-    # 「身份证明」含「身份证」三字，不能当成证件扫描件。
-    n = n.replace("身份证明", "")
-    if len(n) < 4:
-        return set()
-    hits: set[str] = set()
-    for kind, phrases in _KIND_PHRASES:
-        for raw in phrases:
-            p = compact_title(raw)
-            if p and p in n:
-                hits.add(kind)
-                break
-    if hits & {"id_legal", "id_agent"}:
-        hits.discard("identity")
-    if "iso" in hits and not re.search(r'企业资质|施工资质|投标人资质', n):
-        hits.discard("qualification")
-    return hits
-
-
-@lru_cache(maxsize=None)
-def _material_content_labels(path: str, modified: int, size: int):
-    """Cache content evidence by file version, never by a sample or volume."""
-    from pathlib import Path
-    try:
-        if Path(path).suffix.lower() != '.pdf':
-            return '', (), (), 'no_text_reader'
-        import fitz
-        with fitz.open(path) as document:
-            text = '\n'.join(page.get_text() for page in document)
-        title = next((line.strip() for line in text.splitlines() if line.strip()), '')
-        kinds = _kind_hits(title) or _kind_hits(text)
-        return title, tuple(sorted(kinds)), tuple(sorted(material_sources(title))), 'read' if title else 'no_text'
-    except (ImportError, OSError, RuntimeError, ValueError):
-        return '', (), (), 'unreadable'
-
-
-def material_content_check(slot, path):
-    """Reject positive content contradictions; keep unreadable scans diagnostic."""
-    from pathlib import Path
-    path = Path(path)
-    expected = _kind_hits(slot.title) or _kind_hits(slot.hint)
-    try:
-        stat = path.stat()
-        title, actual, sources, status = _material_content_labels(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
-    except OSError:
-        title, actual, sources, status = '', (), (), 'unreadable'
-    wanted = material_sources(slot.title)
-    reason = ('content_category_mismatch' if expected and actual and expected.isdisjoint(actual)
-              else 'content_source_mismatch' if wanted and sources and wanted.isdisjoint(sources) else '')
-    record = {'file': str(path), 'request': slot.title, 'normalized': normalize_material_title(slot.title),
-            'expected_categories': sorted(expected), 'content_title': title,
-            'content_categories': list(actual), 'content_sources': list(sources),
-            'content_status': status, 'reason': reason}
-    if reason:
-        import json, logging
-        logging.getLogger(__name__).info('MATERIAL_FILE_REJECT %s', json.dumps(record, ensure_ascii=True, sort_keys=True))
-    return record
 
 
 # 这些类型互斥：不能因「社保」等弱标签把身份证和审计报告算一类
@@ -464,7 +322,6 @@ def split_invitation_materials(
     catalog: list[PlaceholderItem] | None,
 ) -> tuple[list[PlaceholderItem], list[PlaceholderItem]]:
     """Map when equivalent; unknown obligations retain a stable project-local key."""
-    from api.services.tenders.material_intents import material_key
     catalog_items = [item for item in (catalog or []) if item.key]
     mapped: list[PlaceholderItem] = []
     missing: list[PlaceholderItem] = []

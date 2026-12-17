@@ -6,9 +6,14 @@
 import socket
 from functools import lru_cache
 from ipaddress import AddressValueError, IPv4Address
+from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ROOT = Path(__file__).resolve().parents[2]
+# 源码启动统一读取仓库配置。离线打包环境没有 pyproject.toml，沿用部署工作目录。
+_ENV_FILE = _ROOT / ".env" if (_ROOT / "pyproject.toml").is_file() else Path(".env")
 
 
 def _lan_ipv4() -> str | None:
@@ -23,7 +28,7 @@ def _lan_ipv4() -> str | None:
         pass
     try:
         candidates.extend(
-            address[4][0]
+            str(address[4][0])
             for address in socket.getaddrinfo(
                 socket.gethostname(), None, family=socket.AF_INET, type=socket.SOCK_DGRAM
             )
@@ -48,9 +53,10 @@ class Settings(BaseSettings):
     """应用运行时配置。字段名对应环境变量（大写 + 下划线）。"""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=_ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     expire_unknown_warn: bool = False
@@ -68,11 +74,11 @@ class Settings(BaseSettings):
     # 避开 zhongjiAgent 默认 :8000
     api_port: int = 8100
 
-    database_url: str = (
-        "mysql+asyncmy://weitai:weitai_dev@127.0.0.1:13306/weitai_agent"
+    database_url: str = Field(
+        default="mysql+asyncmy://weitai:weitai_dev@127.0.0.1:13306/weitai_agent", repr=False
     )
     # Docker Compose 默认映射宿主机 26379 → 容器 6379（避开 zhongji 的 16379）
-    redis_url: str = "redis://127.0.0.1:26379/0"
+    redis_url: str = Field(default="redis://127.0.0.1:26379/0", repr=False)
 
     # ---- 对话热记忆 / Stream 归档 ----
     # Redis List TTL：活跃会话在 Redis，过期前由 Worker 补写 MySQL
@@ -97,12 +103,15 @@ class Settings(BaseSettings):
     chat_ttl_scan_cron: str = "0 3 * * *"  # 每天 03:00
     # 应用日志目录（按天文件 weitai-agent.YYYY-MM-DD.log）
     log_dir: str = "./logs"
+    log_level: str = ""
     # 应用日志 / 操作登录日志默认保留天数
     log_retention_days: int = 7
     # 操作日志 / 登录日志保留天数；0 = 跟随 LOG_RETENTION_DAYS
     audit_log_retention_days: int = 0
 
-    jwt_secret_key: str = "change-me-in-production-use-long-random-string"
+    jwt_secret_key: str = Field(
+        default="change-me-in-production-use-long-random-string", repr=False
+    )
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 30
     jwt_refresh_token_expire_days: int = 7
@@ -118,7 +127,7 @@ class Settings(BaseSettings):
     # none = 不转写，视频上传会失败在入库阶段
     asr_provider: str = "none"
     asr_api_base: str = ""
-    asr_api_key: str = ""
+    asr_api_key: str = Field(default="", repr=False)
     asr_model: str = "whisper-1"
     asr_language: str = "zh"
 
@@ -126,14 +135,14 @@ class Settings(BaseSettings):
     # none = 不调云，扫描页/图片会失败
     ocr_provider: str = "none"
     ocr_endpoint: str = "ocr-api.cn-hangzhou.aliyuncs.com"
-    ocr_access_key_id: str = ""
-    ocr_access_key_secret: str = ""
+    ocr_access_key_id: str = Field(default="", repr=False)
+    ocr_access_key_secret: str = Field(default="", repr=False)
     ocr_type: str = "Advanced"
     ocr_timeout_seconds: int = 60
     # 文档智能 PDF 转 Word。密钥可与 OCR 共用；空则回退 OCR_ACCESS_KEY_*
     docmind_endpoint: str = "docmind-api.cn-hangzhou.aliyuncs.com"
-    docmind_access_key_id: str = ""
-    docmind_access_key_secret: str = ""
+    docmind_access_key_id: str = Field(default="", repr=False)
+    docmind_access_key_secret: str = Field(default="", repr=False)
     # basic=新链路；keep_format=旧链路，版式更紧时再改
     docmind_pdf_option: str = "basic"
     docmind_timeout_seconds: int = 360
@@ -174,7 +183,7 @@ class Settings(BaseSettings):
     chat_embed_cache_ttl_seconds: int = 7 * 24 * 3600
 
     qdrant_url: str = "http://127.0.0.1:16333"
-    qdrant_api_key: str = ""
+    qdrant_api_key: str = Field(default="", repr=False)
     qdrant_collection: str = "weitai_knowledge"
     # none / int8 / binary — 仅新建集合时生效；已有集合用系统设置「应用」重建
     qdrant_quantization: str = "none"
@@ -211,7 +220,7 @@ class Settings(BaseSettings):
     onlyoffice_document_server_url: str = Field(
         default_factory=_default_onlyoffice_document_server_url
     )
-    onlyoffice_jwt_secret: str = "onlyoffice-dev-secret-change-me"
+    onlyoffice_jwt_secret: str = Field(default="onlyoffice-dev-secret-change-me", repr=False)
     # 文档服务拉取 docx / 回调保存用的 API 根（Windows/Mac Docker 默认 host.docker.internal）
     onlyoffice_public_api_base: str = "http://host.docker.internal:8100"
     onlyoffice_download_token_ttl_seconds: int = 3600
@@ -227,9 +236,21 @@ class Settings(BaseSettings):
     yozo_public_api_base: str = ""
     # 可选：私有化若仍要 HMAC 验签则填写；纯远程文档可不填
     yozo_app_id: str = ""
-    yozo_app_key: str = ""
+    yozo_app_key: str = Field(default="", repr=False)
     # 可选：从永中再下载新版本时的 API 根（云编辑 DMC，或私有化等价地址）
     yozo_api_base: str = ""
+
+    @field_validator("log_level")
+    @classmethod
+    def _normalize_log_level(cls, value: str) -> str:
+        level = value.strip().upper()
+        if level not in {"", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("LOG_LEVEL 仅支持 DEBUG、INFO、WARNING、ERROR、CRITICAL 或留空")
+        return level
+
+    @property
+    def effective_log_level(self) -> str:
+        return self.log_level or ("DEBUG" if self.debug else "INFO")
 
     @property
     def doc_preview_engine(self) -> str:

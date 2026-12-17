@@ -12,12 +12,15 @@ import asyncio
 import json
 import os
 import signal
+from datetime import UTC
 from typing import Any
 
+from redis.typing import EncodableT, FieldT
 from sqlalchemy import select
 
 from common.config import get_settings
 from common.logging import get_logger, setup_logging
+from common.redaction import redact_text
 from common.redis_client import close_redis, get_redis
 from db.models.chat import ChatMessage, ChatSession
 from db.session import AsyncSessionLocal
@@ -64,10 +67,9 @@ class ChatStreamConsumer:
                     return
                 last_exc = exc
                 logger.warning(
-                    "redis not ready attempt=%s/10 url=%s err=%s",
+                    "redis not ready attempt=%s/10 error=%s",
                     attempt,
-                    self.settings.redis_url,
-                    exc,
+                    type(exc).__name__,
                 )
                 try:
                     await close_redis()
@@ -121,9 +123,12 @@ class ChatStreamConsumer:
                     )
 
     async def _to_dlq(self, msg_id: str, fields: dict[str, Any], err: str) -> None:
-        payload = {k: (v if isinstance(v, str) else str(v)) for k, v in fields.items()}
+        payload: dict[FieldT, EncodableT] = {
+            k: (v if isinstance(v, str) else str(v)) for k, v in fields.items()
+        }
         payload["originId"] = msg_id
-        payload["error"] = err[:2000]
+        # 原始消息留给重试。异常中的连接地址等凭据须在截断前先脱敏。
+        payload["error"] = redact_text(err)[:2000]
         await self.redis.xadd(self.settings.chat_stream_dlq_key, payload)
 
     async def _archive_one(self, stream_msg_id: str, fields: dict[str, Any]) -> None:
@@ -171,12 +176,12 @@ class ChatStreamConsumer:
                     return
 
             created_ms = int(message.get("createdAt") or 0)
-            from datetime import datetime, timezone
+            from datetime import datetime
 
             created_at = (
-                datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc)
+                datetime.fromtimestamp(created_ms / 1000, tz=UTC)
                 if created_ms > 0
-                else datetime.now(timezone.utc)
+                else datetime.now(UTC)
             )
 
             from api.services.ai.chat_images import merge_images_with_attachments
@@ -220,7 +225,7 @@ class ChatStreamConsumer:
 
 async def run_consumer() -> None:
     settings = get_settings()
-    setup_logging("DEBUG" if settings.debug else "INFO")
+    setup_logging(settings.effective_log_level)
     consumer = ChatStreamConsumer()
     loop = asyncio.get_running_loop()
 

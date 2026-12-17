@@ -9,7 +9,9 @@ from docx.oxml.ns import qn
 
 def letter_region(doc, brief) -> set:
     from api.services.tenders.format_rules import peel_toc_lead
-    from api.services.tenders.pdf_format import _business_slice_kinds, _el_text, toc_block_ids
+    from api.services.tenders.form_blanks import _el_text
+    from api.services.tenders.format_index import toc_block_ids
+    from api.services.tenders.pdf_format import _business_slice_kinds
     from api.services.tenders.word_structure import numbering_info, outline_level
 
     toc = set(toc_block_ids(doc))

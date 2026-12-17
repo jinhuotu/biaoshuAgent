@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from api.services.document_rules.materials import material_kinds
+
 _WS_RE = re.compile(r"\s+")
 _ASCII_TERM_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-.]{1,}|\d+(?:\.\d+)?")
 _STOP = frozenset(
@@ -251,10 +253,8 @@ def _slot_key(tags: object) -> str:
 
 
 def query_slot_keys(query: str) -> set[str]:
-    from api.services.tenders.match import _kind_hits
-
     q = compact_search_query(query).replace("的", "")
-    return _kind_hits(q)
+    return material_kinds(q)
 
 
 def restrict_slot_hits(

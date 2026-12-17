@@ -1,9 +1,8 @@
 """认证路由：登录 / 刷新 / 当前用户。"""
 
 from fastapi import APIRouter, Request
-from sqlalchemy import select
-from sqlalchemy.orm import selectinload
 
+from api.authentication import token_subject
 from api.deps import CurrentUser, DbSession
 from api.schemas.auth import LoginRequest, RefreshRequest, TokenPair, UserInfo
 from api.services import audit as audit_svc
@@ -14,10 +13,10 @@ from common.response import ok
 from common.security import (
     create_access_token,
     create_refresh_token,
-    decode_token,
     verify_password,
 )
 from db.models.user import User
+from db.session import release_read_connection
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -39,11 +38,10 @@ async def _user_info(db, user: User) -> UserInfo:
 async def login(body: LoginRequest, request: Request, db: DbSession) -> dict:
     ip = audit_svc.client_ip(request)
     ua = audit_svc.user_agent(request)
-    result = await db.execute(
-        select(User).options(selectinload(User.roles)).where(User.username == body.username)
-    )
-    user = result.scalar_one_or_none()
+    user = await users_svc.find_user_by_username(db, body.username)
     if user is None or not verify_password(body.password, user.hashed_password):
+        # 登录审计需要独立提交。先释放查询连接，避免并发失败登录各自占用两条连接。
+        await release_read_connection(db)
         await audit_svc.record_login(
             username=body.username,
             success=False,
@@ -54,6 +52,7 @@ async def login(body: LoginRequest, request: Request, db: DbSession) -> dict:
         )
         raise AppError(ErrorCode.UNAUTHORIZED, "invalid username or password", status_code=401)
     if not user.is_active:
+        await release_read_connection(db)
         await audit_svc.record_login(
             username=user.username,
             success=False,
@@ -83,15 +82,7 @@ async def login(body: LoginRequest, request: Request, db: DbSession) -> dict:
 
 @router.post("/refresh")
 async def refresh(body: RefreshRequest) -> dict:
-    try:
-        payload = decode_token(body.refresh_token)
-    except ValueError as exc:
-        raise AppError(ErrorCode.UNAUTHORIZED, "invalid refresh token", status_code=401) from exc
-    if payload.get("type") != "refresh":
-        raise AppError(ErrorCode.UNAUTHORIZED, "token type must be refresh", status_code=401)
-    subject = payload.get("sub")
-    if not subject:
-        raise AppError(ErrorCode.UNAUTHORIZED, "invalid token subject", status_code=401)
+    subject = token_subject(body.refresh_token, expected="refresh")
     tokens = TokenPair(
         access_token=create_access_token(subject),
         refresh_token=create_refresh_token(subject),

@@ -11,34 +11,36 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
-from api.services.tenders.categories import chapter_draft_text
-from api.services.tenders.document import (
+from api.services.tenders.tech_text import chapter_draft_text
+from api.services.tenders.word_bookmarks import _no_underline
+from api.services.tenders.word_fields import (
     _LETTER_SIGN_RIGHT_KW,
     _SIGN_OFF_KW,
     _add_bottom_sign_spacer,
     _apply_fixed_table_widths,
     _auth_text,
-    _commercial_dev_rows,
-    _embed_tech_drawings,
     _forbid_row_split,
     _glue_sign_off,
-    _deviation_rows,
-    _technical_dev_rows,
     _distribute_twips,
-    _fill_quote_section,
     _form_run,
     _insert_table_after,
-    _no_underline,
-    _ordered_perf_lines,
-    _perf_amount_text,
     _rewrite_date_line,
     _rewrite_labeled_underline,
     _set_tbl_borders,
     _set_word_wrap,
     _usable_width_twips,
     _write_cell,
-    _write_factory_commitment,
     _ymd,
+)
+from api.services.tenders.word_sections import (
+    _commercial_dev_rows,
+    _embed_tech_drawings,
+    _deviation_rows,
+    _technical_dev_rows,
+    _fill_quote_section,
+    _ordered_perf_lines,
+    _perf_amount_text,
+    _write_factory_commitment,
 )
 from api.services.tenders.money import rmb_figure, rmb_pair, rmb_uppercase
 from api.services.tenders.outline import compact_title, is_seal_register, letter_role

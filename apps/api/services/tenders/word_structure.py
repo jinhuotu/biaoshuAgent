@@ -4,8 +4,49 @@ from __future__ import annotations
 
 import re
 
+from docx import Document
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
+
+_INLINE_TEXT = {qn("w:tab"): "\t", qn("w:br"): "\n", qn("w:cr"): "\n"}
+
+
+def inline_nodes(paragraph: Paragraph) -> list[tuple]:
+    """按可见顺序返回文字、换行与制表符，替换时使用同一套字符偏移。"""
+    nodes = paragraph._p.xpath(
+        "./w:r/* | ./w:hyperlink/w:r/* | ./w:sdt/w:sdtContent/w:r/*"
+        " | ./w:ins/w:r/* | ./w:smartTag/w:r/*"
+    )
+    return [
+        (node, (node.text or "") if node.tag == qn("w:t") else _INLINE_TEXT[node.tag])
+        for node in nodes if node.tag == qn("w:t") or node.tag in _INLINE_TEXT
+    ]
+
+
+def replace_inline_span(paragraph: Paragraph, start: int, end: int, replacement: str) -> None:
+    """仅替换命中范围内的文字和制表符，保留两侧的格式与超链接。"""
+    offset = 0
+    for node, original in inline_nodes(paragraph):
+        limit = offset + len(original)
+        if start < limit and end > offset:
+            value = original[:max(start - offset, 0)]
+            if offset <= start:
+                value += replacement
+            value += original[max(end - offset, 0):]
+            for index, part in enumerate(value.split("\t")):
+                if index:
+                    node.addprevious(OxmlElement("w:tab"))
+                if part:
+                    text_node = OxmlElement("w:t")
+                    text_node.text = part
+                    if part != part.strip():
+                        text_node.set(qn("xml:space"), "preserve")
+                    node.addprevious(text_node)
+            node.getparent().remove(node)
+        if limit >= end:
+            break
+        offset = limit
 
 
 def outline_level(doc, el):
@@ -131,3 +172,49 @@ def numbering_labels(doc, paragraphs, *, toc=False):
         )
         result[el] = (label, rank)
     return result
+
+
+def _title_style_name(name: str | None) -> bool:
+    compact = re.sub(r"\s+", "", (name or "")).casefold()
+    return compact in {
+        *(f"heading{i}" for i in range(1, 10)),
+        *(f"标题{i}" for i in range(1, 10)),
+        "title", "subtitle", "标题", "副标题",
+    }
+
+
+def is_word_heading(doc: Document, paragraph: Paragraph) -> bool:
+    """Recognize named title styles and heading levels defined in the source Word."""
+    return _title_style_name(paragraph.style.name) or bool(outline_level(doc, paragraph._p))
+
+
+def _styled_p(text: str, *, size_pt: float, bold: bool = False, center: bool = False) -> object:
+    p = OxmlElement("w:p")
+    ppr = OxmlElement("w:pPr")
+    p.append(ppr)
+    if center:
+        jc = OxmlElement("w:jc")
+        jc.set(qn("w:val"), "center")
+        ppr.append(jc)
+    run = OxmlElement("w:r")
+    rpr = OxmlElement("w:rPr")
+    if bold:
+        rpr.append(OxmlElement("w:b"))
+        rpr.append(OxmlElement("w:bCs"))
+    sz = OxmlElement("w:sz")
+    sz.set(qn("w:val"), str(int(size_pt * 2)))
+    rpr.append(sz)
+    sz_cs = OxmlElement("w:szCs")
+    sz_cs.set(qn("w:val"), str(int(size_pt * 2)))
+    rpr.append(sz_cs)
+    fonts = OxmlElement("w:rFonts")
+    fonts.set(qn("w:ascii"), "宋体")
+    fonts.set(qn("w:hAnsi"), "宋体")
+    fonts.set(qn("w:eastAsia"), "宋体")
+    rpr.append(fonts)
+    run.append(rpr)
+    node = OxmlElement("w:t")
+    node.text = text
+    run.append(node)
+    p.append(run)
+    return p

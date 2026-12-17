@@ -2,8 +2,15 @@
 import json
 import re
 
-COMPANY_RE = re.compile(r'[\u4e00-\u9fffA-Za-z0-9·（）()]{2,60}(?:有限责任公司|股份有限公司|有限公司|事务所|合作社|研究院)')
-BIDDER_RE = re.compile(r'(?:投标人|响应人|供应商|承包人|乙方|卖方)(?:名称|全称)?\s*[:：]\s*([^\n；;。]{2,100})')
+from api.services.document_rules import bidder
+from api.services.document_rules.bidder import COMPANY_RE, same_company
+
+# 历史标书和企业资料仍按原路径读取这些规则。
+BIDDER_RE = bidder.BIDDER_RE
+company_key = bidder.company_key
+foreign_bidder = bidder.foreign_bidder
+named_bidders = bidder.named_bidders
+
 _SUBJECT_LABEL = re.compile(
     r'^\s*(?P<role>致|招标人|采购人|发包人|业主|投标人|响应人|供应商|承诺人|承包人)'
     r'(?:名称|全称)?(?:\s*[（(][^）)\n]*[）)])?\s*[:：][:：\s]*'
@@ -11,18 +18,6 @@ _SUBJECT_LABEL = re.compile(
 _RECIPIENTS = {'致', '招标人', '采购人', '发包人', '业主'}
 _SUBJECT_COMPANY = re.compile(COMPANY_RE.pattern.replace('|事务所', '|公司|集团|事务所'))
 _BARE_ADDRESSEE = re.compile(r'^\s*(' + _SUBJECT_COMPANY.pattern + r')\s*[:：]')
-
-
-def company_key(value):
-    return re.sub(r'[\s　（）()]', '', str(value or '')).casefold()
-
-
-def same_company(left, right, *, left_code='', right_code=''):
-    left_code=re.sub(r'\s+','',str(left_code or '')).upper()
-    right_code=re.sub(r'\s+','',str(right_code or '')).upper()
-    if left_code and right_code:
-        return left_code == right_code
-    return bool(company_key(left) and company_key(left) == company_key(right))
 
 
 def credit_codes_from_document(doc):
@@ -42,22 +37,6 @@ def credit_codes_from_document(doc):
 def credit_code_from_document(doc):
     codes=credit_codes_from_document(doc)
     return next(iter(codes)) if len(codes)==1 else ''
-
-
-def named_bidders(text):
-    names = []
-    for match in BIDDER_RE.finditer(text or ''):
-        raw = match.group(1).strip()
-        if re.search(r'必须|应当|须为|须是|具备|应为|具有|资格|提供|提交|填写|签字|盖章|[_＿]', raw):
-            continue
-        company = COMPANY_RE.search(raw)
-        if company:
-            names.append(company.group())
-    return list(dict.fromkeys(names))
-
-
-def foreign_bidder(text, bidder_name=''):
-    return any(not same_company(name, bidder_name) for name in named_bidders(text))
 
 
 def subject_changes(text, brief):
@@ -123,15 +102,15 @@ def guard_draft_subjects(brief):
 def guard_document_subjects(doc, brief, *, repair=False):
     from docx.oxml.ns import qn
     from docx.text.paragraph import Paragraph
-    from api.services.tenders.document import _inline_nodes, _replace_inline_span
+    from api.services.tenders.word_structure import inline_nodes, replace_inline_span
 
     notes = []
     for index, node in enumerate(doc.element.body.iter(qn('w:p')), 1):
         paragraph = Paragraph(node, doc)
-        text = ''.join(value for _, value in _inline_nodes(paragraph))
+        text = ''.join(value for _, value in inline_nodes(paragraph))
         for start, end, company, expected in reversed(subject_changes(text, brief)):
             notes.append(_subject_replacement(company, expected, f'正文第{index}段', repair))
-            _replace_inline_span(paragraph, start, end, expected)
+            replace_inline_span(paragraph, start, end, expected)
     return notes
 
 

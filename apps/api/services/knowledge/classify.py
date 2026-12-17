@@ -6,8 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from api.services.tenders.history import contains_foreign_bidder
-from api.services.tenders.company_identity import same_company, COMPANY_RE
+from api.services.document_rules.bidder import foreign_bidder, named_bidders, same_company
 
 TAG_BID_FOREIGN = "bid_foreign"
 
@@ -124,7 +123,7 @@ def classify_kb_document(
     if name_looks_like_bid_package(name):
         return KbClass(True, "文件名像整份投标文件/投标函，已保留原件但不向量化，检索将跳过")
     blob = f"{name}\n{text or ''}"
-    if contains_foreign_bidder(blob, bidder_name):
+    if foreign_bidder(blob, bidder_name):
         return KbClass(True, "正文或文件名出现其他公司投标主体，不写入检索")
     others = _other_company_bidders(text or "", bidder_name)
     if others:
@@ -143,9 +142,11 @@ def should_skip_kb_retrieval(
         return True
     labels = {str(t).strip() for t in tags or []}
     if bidder_name is not None and ({'投标资料', 'tech_bid'} & labels):
-        owners = [tag[7:] for tag in labels if tag.startswith('bidder:')]
-        from api.services.tenders.company_identity import named_bidders
-
-        owners = owners or named_bidders(content)
-        return not owners or any(not same_company(owner, bidder_name) for owner in owners) or contains_foreign_bidder(content, bidder_name)
-    return classify_kb_document(name=name, text=content, tags=tags, bidder_name=bidder_name or '').skip_vectorize
+        # 标签可补足正文缺少的主体，但不能覆盖正文中明确署名的其他公司。
+        owners = [tag[7:] for tag in labels if tag.startswith("bidder:")] or named_bidders(content)
+        if not owners or any(not same_company(owner, bidder_name) for owner in owners):
+            return True
+        return foreign_bidder(content, bidder_name)
+    return classify_kb_document(
+        name=name, text=content, tags=tags, bidder_name=bidder_name or ""
+    ).skip_vectorize

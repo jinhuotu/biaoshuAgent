@@ -16,6 +16,7 @@ from api.services.mcp.client import iter_chunked_text, openai_tool_name, parse_o
 from api.services.mcp.pool import McpSessionPool
 from common.logging import get_logger
 from common.redis_tools import check_sliding_rate_limit
+from db.session import release_read_connection
 
 logger = get_logger(__name__)
 
@@ -80,8 +81,13 @@ def to_openai_tools(enabled: list[dict[str, Any]]) -> list[dict[str, Any]]:
         hints = {
             "list_connections": " Only reports env config; does not prove SQL login works.",
             "test_connection": " Prefer omitting connectionName to use MSSQL_CONNECTION_STRING.",
-            "list_databases": " Prefer list_tables on the default DB instead; list_databases is slow and often times out.",
-            "list_tables": " Prefer omitting connectionName. Use this before sample_data/execute_query.",
+            "list_databases": (
+                " Prefer list_tables on the default DB instead; "
+                "list_databases is slow and often times out."
+            ),
+            "list_tables": (
+                " Prefer omitting connectionName. Use this before sample_data/execute_query."
+            ),
             "sample_data": " Prefer omitting connectionName.",
             "execute_query": " Prefer omitting connectionName. Use for SELECT only.",
             "describe_table": " Prefer omitting connectionName.",
@@ -107,7 +113,7 @@ def _filter_enabled_tools(
     tools_enabled: bool = True,
     allowed_tool_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """tools_enabled=False → 无工具；allowed_tool_ids 非空 → 白名单；None/空列表且启用 → 不额外限制。"""
+    """禁用时无工具。启用且有白名单时仅返回命中项，空白名单不额外限制。"""
     if not tools_enabled:
         return []
     if allowed_tool_ids:
@@ -138,6 +144,8 @@ async def run_chat_with_mcp(
     为 True 时使用全部已启用工具。
     """
     raw_enabled = await mcp_svc.list_enabled_tools_for_chat(db)
+    # 后面可能等待模型数分钟。工具定义已经读完，先归还只读查询使用的连接。
+    await release_read_connection(db)
     enabled = drop_fs_tools_for_tender_lib(
         _filter_enabled_tools(
             raw_enabled,

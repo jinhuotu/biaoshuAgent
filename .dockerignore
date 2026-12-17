@@ -1,6 +1,9 @@
 .git
 .venv
 .pytest_cache
+pytest-cache-files-*
+tmp
+.tmp
 .mypy_cache
 .ruff_cache
 .idea

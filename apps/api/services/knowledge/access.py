@@ -9,14 +9,15 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from api.services.knowledge.bases import PURPOSE_RAG, get_base_by_public_id, to_base_item
-from api.services.menus import can_access_menu, user_is_admin
+from api.services.menu_policy import can_access_menu
+from api.services.permissions import user_is_admin
 from common.errors import AppError, ErrorCode
 from db.models.knowledge import KnowledgeBase, KnowledgeBaseAcl
 from db.models.role import Role
@@ -34,9 +35,10 @@ def is_company_tender_library_id(public_id: str) -> bool:
 def is_tender_library_id(public_id: str) -> bool:
     return public_id == TENDER_LIB_PUBLIC_ID or is_company_tender_library_id(public_id)
 
-PERM_VIEW = "view"
-PERM_USE = "use"
-PERM_MANAGE = "manage"
+
+PERM_VIEW: Final = "view"
+PERM_USE: Final = "use"
+PERM_MANAGE: Final = "manage"
 Perm = Literal["view", "use", "manage"]
 
 _ALL = frozenset({PERM_VIEW, PERM_USE, PERM_MANAGE})
@@ -254,7 +256,7 @@ async def list_acl(db: AsyncSession, user: User, public_id: str) -> dict[str, An
         select(User).where(User.is_active.is_(True)).order_by(User.id.asc())
     )
     roles_result = await db.execute(select(Role).order_by(Role.id.asc()))
-    users = [
+    users: list[dict[str, Any]] = [
         {
             "id": u.id,
             "username": u.username,
@@ -263,7 +265,7 @@ async def list_acl(db: AsyncSession, user: User, public_id: str) -> dict[str, An
         }
         for u in users_result.scalars().all()
     ]
-    roles = [
+    roles: list[dict[str, Any]] = [
         {"id": r.id, "code": r.code, "name": r.name}
         for r in roles_result.scalars().all()
     ]
@@ -301,7 +303,7 @@ async def replace_acl(
         if st not in {_SUBJECT_USER, _SUBJECT_ROLE}:
             raise AppError(ErrorCode.VALIDATION, "subjectType 须为 user 或 role", status_code=422)
         try:
-            sid = int(raw.get("subjectId"))
+            sid = int(raw.get("subjectId") or 0)
         except (TypeError, ValueError) as exc:
             raise AppError(ErrorCode.VALIDATION, "subjectId 无效", status_code=422) from exc
         if sid <= 0:
@@ -339,9 +341,9 @@ async def replace_acl(
         (row.subject_type, int(row.subject_id)): row for row in rows
     }
     keep = set(incoming.keys())
-    for key, row in existing_map.items():
+    for key, existing in existing_map.items():
         if key not in keep:
-            await db.delete(row)
+            await db.delete(existing)
     for key, flags in incoming.items():
         st, sid = key
         view, use, manage = flags

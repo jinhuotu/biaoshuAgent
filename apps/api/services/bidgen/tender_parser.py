@@ -85,6 +85,7 @@ class ScoreCriterion:
     rule: str
     tiers: list[dict] = field(default_factory=list)
     source_path: str = ""
+    details: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -102,6 +103,7 @@ class FormatItem:
     children_required: bool = False
     template: list[dict] = field(default_factory=list)  # 第六章正文里给出的格式原文
     submission_mode: str = ""
+    details: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -143,8 +145,11 @@ class TenderInfo:
     supplements: list[dict] = field(default_factory=list)
     key_clauses: list[dict] = field(default_factory=list)
     criteria: list[ScoreCriterion] = field(default_factory=list)
+    score_groups: list[dict] = field(default_factory=list)
+    veto_conditions: list[dict] = field(default_factory=list)
     scoring_weights: dict[str, dict[str, int]] = field(default_factory=dict)
     format_items: list[FormatItem] = field(default_factory=list)
+    format_gaps: list[dict] = field(default_factory=list)
     # "integrated"：格式目录取自整本招标文件的格式章节，按原文顺序编排，不分商务 / 技术两卷
     format_layout: str = ""
     format_source: str = ""  # "list"：须知中的组成清单；"platform"：格式章的电子商务平台目录
@@ -692,13 +697,14 @@ def _parse_contract(blocks: list[DocBlock], info: TenderInfo) -> None:
             info.contract_clauses.append({"scope": _clean(row[0]), "clause": _clean(row[2]), "content": _clean(row[3])})
 
 
-def parse_tender_package(entries: list[ArchiveEntry], workspace: Path, archive_name: str) -> TenderInfo:
+def parse_tender_package(entries: list[ArchiveEntry], workspace: Path, archive_name: str, *, fusion: bool = False) -> TenderInfo:
     """解析整个招标包。``workspace`` 为解包根目录。"""
     info = TenderInfo()
     matched = re.search(r"(包\s*\d+)", archive_name)
     info.package_no = matched.group(1).replace(" ", "") if matched else ""
     main_blocks: list[DocBlock] = []
     main_documents: list[tuple[str, list[DocBlock]]] = []
+    originals = {}
     scoring_attachments: list[tuple[ArchiveEntry, list[DocBlock] | None]] = []
     for entry in flatten_entries(entries):
         if entry.is_word_lock_file:
@@ -721,6 +727,10 @@ def parse_tender_package(entries: list[ArchiveEntry], workspace: Path, archive_n
         elif entry.suffix in (".doc", ".wps"):
             note = "该格式暂不解析，已保留原件；如为关键文件请另存为 .docx 后重新上传。"
         role = classify_entry(entry, blocks)
+        if fusion and blocks and role == ROLE_OTHER and entry.suffix == ".docx":
+            from api.services.bidgen.original_template.manifest import group_for
+            if any(group_for(b.text) for b in blocks if b.kind == "paragraph"):
+                role = ROLE_MAIN
         info.files.append(
             {
                 "name": entry.name,
@@ -743,12 +753,19 @@ def parse_tender_package(entries: list[ArchiveEntry], workspace: Path, archive_n
         elif role == ROLE_MAIN:
             main_blocks.extend(blocks)
             main_documents.append((entry.logical_path, blocks))
+            if entry.suffix == '.docx':
+                originals[entry.logical_path] = workspace / entry.storage_path
         elif role == ROLE_TECH_SPEC:
             info.tech_specs.append(_parse_tech_spec(entry, blocks))
         elif role == ROLE_CONTRACT:
             _parse_contract(blocks, info)
     if main_blocks:
         _parse_key_clauses(main_blocks, info)
+        if fusion:
+            from api.services.bidgen.construction_scoring import parse_construction_scores
+
+            for path, blocks in main_documents:
+                parse_construction_scores(blocks, path, info)
         _parse_scoring(main_blocks, info)
         _parse_category_weights(main_blocks, info)
         platform_format = any(_parse_platform_format_directory(blocks, info, path) for path, blocks in main_documents)
@@ -756,10 +773,24 @@ def parse_tender_package(entries: list[ArchiveEntry], workspace: Path, archive_n
         if legacy_format:
             _parse_format_directory(main_blocks, info)
         parse_integrated_document(main_blocks, info, legacy_format=legacy_format)
+        if fusion and not (legacy_format or platform_format):
+            from api.services.bidgen.construction_formats import parse_original_directory
+            from api.services.bidgen.integrated_parser import supplement_fusion_facts
+
+            supplement_fusion_facts(main_blocks, info)
+            mapped = []
+            for path, blocks in main_documents:
+                if path in originals:
+                    mapped.extend(parse_original_directory(originals[path], path, blocks, info))
+            if mapped:
+                info.format_items = mapped
+                info.format_layout = "integrated"
+                info.format_source = "original"
         if info.format_layout == "integrated":
             info.project_facts = extract_project_facts(main_blocks, info)
         if not info.format_items:
-            info.warnings.append("未在招标文件中找到“投标文件格式目录”，将按通用货物类投标文件结构编排。")
+            info.warnings.append("未识别到格式目录，请核对正文格式章和独立原表。" if fusion else
+                                 "未在招标文件中找到“投标文件格式目录”，将按通用货物类投标文件结构编排。")
     else:
         info.warnings.append("未识别到招标文件正文（投标人须知 / 评标办法 / 投标文件格式），评分自查与格式编排将受限。")
     _parse_scoring_attachments(scoring_attachments, info)

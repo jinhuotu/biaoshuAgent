@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import re
 
+from api.services.tenders.format_index import _ITEM_PREFIX, toc_title_key as toc_title_key
+from api.services.tenders.form_blanks import protected_date_label
 from api.services.tenders.classifier import is_chapter_title
 from api.services.tenders.schema import BidBrief, OUTLINE_KINDS, OutlineItem
+from api.services.tenders.volume_rules import is_volume_label, item_volume, title_goes_technical
 
 _FORMAT_HEAD = re.compile(
     r"(?P<title>(?:第[一二三四五六七八九十0-9]+[章节部分][^\n]{0,24})?"
@@ -17,14 +20,6 @@ _CHAPTER_LINE = re.compile(
     r"^第(?P<num>[一二三四五六七八九十0-9]+)(?P<unit>[章节部分])\s*(?P<rest>\S.*)?$"
 )
 
-_ITEM_PREFIX = re.compile(
-    r"^(?:"
-    r"附(?:件)?[（(]?[一二三四五六七八九十0-9]+[)）]?"
-    r"|[（(][一二三四五六七八九十0-9]+[)）]"
-    r"|[一二三四五六七八九十]{1,2}、"
-    r"|[0-9]{1,2}[.．、]"
-    r")[、.．:：\s]*"
-)
 
 _ATTACH_HINT = re.compile(r"附(?:件)?[（(]?[一二三四五六七八九十0-9]+")
 _ATTACH_SEQ = re.compile(r"附(?:件)?[（(]?([一二三四五六七八九十0-9]+)[)）]?")
@@ -229,15 +224,6 @@ def compact_title(text: str) -> str:
     return re.sub(r"[\s/／|｜]+", "", text or "")
 
 
-def toc_title_key(text: str) -> str:
-    """仅供目录与正文对齐；不改显示标题、分类或层级。"""
-    title = _ITEM_PREFIX.sub("", (text or "").strip())
-    key = re.sub(r"[\s、，,：:／/|｜]+", "", title)
-    if re.fullmatch(r"(?:技术(?:和|与|及)?商务|商务(?:和|与|及)?技术)(?:差异|偏差|偏离)表", key):
-        return "商务和技术偏差表"
-    return key
-
-
 def bid_item_title(title: str) -> str:
     from api.services.tenders.title_cleanup import strip_title_tail
 
@@ -281,8 +267,6 @@ def _is_buyer_spec_title(n: str) -> bool:
 def _is_tech_chapter_title(n: str) -> bool:
     if any(k in n for k in ("装订", "暗标", "编制及", "使用说明", "须知")):
         return False
-    from api.services.tenders.categories import title_goes_technical
-
     if title_goes_technical(n):
         return True
     if any(k in n for k in _TECH_CHAPTER_MARKS):
@@ -674,8 +658,6 @@ def _is_clause_title(title: str) -> bool:
 
 
 def _biz_sort_key(item: OutlineItem, idx: int) -> tuple[int, int, int]:
-    from api.services.tenders.categories import item_volume
-
     kind = (item.kind or "").strip()
     n = compact_title(item.title)
     if kind in {"tech_plan", "tech_chapter", "tech_dev"} or item_volume(
@@ -841,8 +823,6 @@ def slice_copied_letter_body(body: str, title: str) -> str:
 
 
 def _keep_in_bid_outline(item: OutlineItem) -> bool:
-    from api.services.tenders.categories import is_volume_label, title_goes_technical
-
     kind = (item.kind or "").strip()
     if kind in {"tech_plan", "tech_chapter", "tech_dev"}:
         return not is_volume_label(item.title)
@@ -909,8 +889,6 @@ def _order_tech_items(items: list[OutlineItem]) -> list[OutlineItem]:
 
 def _verbatim_volume_items(raw: list[OutlineItem], volume: str) -> list[OutlineItem]:
     """按标书生成：保持抽出的顺序和标题，不补公司固定章节、不重排。"""
-    from api.services.tenders.categories import is_volume_label, item_volume, title_goes_technical
-
     raw = retain_lettered_children(raw)
     out: list[OutlineItem] = []
     for item in raw:
@@ -933,8 +911,6 @@ def _verbatim_volume_items(raw: list[OutlineItem], volume: str) -> list[OutlineI
 
 def items_for_volume(brief: BidBrief, volume: str) -> list[OutlineItem]:
     """商务标 / 技术标分卷。卷名标题不当正文；商务标补必备页，技术标不发明请书没有的页。"""
-    from api.services.tenders.categories import is_volume_label, item_volume, title_goes_technical
-
     raw = [item for item in (brief.outlineItems or []) if not item.skipped]
     if (brief.layoutMode or "").strip() == "outline":
         return _verbatim_volume_items(raw, volume)
@@ -2040,23 +2016,8 @@ def renumber_outline(items: list[OutlineItem]) -> list[OutlineItem]:
     return out
 
 
-def extract_outline(text: str) -> tuple[str, list[OutlineItem]]:
-    """从邀请书/招标书正文抽出格式章节条目。找不到则返回空列表，不报错。"""
-    raw = unmash_invitation_text(text or "")
-    chapter, body = _format_section(raw)
-    if body:
-        catalog_items = _outline_from_directory(body)
-        if catalog_items:
-            letter_body = {item.id: item.body for item in catalog_items if (item.body or "").strip()}
-            catalog_items = dedupe_outline_items(catalog_items)
-            _attach_item_bodies(catalog_items, body)
-            for item in catalog_items:
-                kept = letter_body.get(item.id) or ""
-                if kept:
-                    item.body = kept
-            return chapter, mark_outline_chapters(retain_lettered_children(catalog_items))
-        body = _explode_enum_lines(body)
-    lines = _candidate_lines(body or raw, whole_doc=not bool(body))
+def _outline_from_candidates(lines: list[tuple[str, str]]) -> list[OutlineItem]:
+    """目录不可用时从标题候选中取章，保留原始顺序和编号。"""
     items: list[OutlineItem] = []
     seen: set[str] = set()
     enum_at: dict[str, int] = {}
@@ -2109,14 +2070,36 @@ def extract_outline(text: str) -> tuple[str, list[OutlineItem]]:
             break
     if dropped:
         items = [item for i, item in enumerate(items) if i not in dropped and item is not None]
+    return items
+
+
+def _attach_outline_templates(items: list[OutlineItem], templates: str) -> list[OutlineItem]:
+    """挂接原件正文。字母小节自带的正文优先于按标题匹配的模板。"""
     letter_body = {item.id: item.body for item in items if (item.body or "").strip()}
     items = dedupe_outline_items(items)
-    templates = body or _template_region(raw) or raw
     _attach_item_bodies(items, templates)
     for item in items:
         kept = letter_body.get(item.id) or ""
         if kept:
             item.body = kept
+    return items
+
+
+def extract_outline(text: str) -> tuple[str, list[OutlineItem]]:
+    """优先沿用格式章目录，缺少目录时才从正文推断章节。"""
+    raw = unmash_invitation_text(text or "")
+    chapter, body = _format_section(raw)
+    if body:
+        catalog = _outline_from_directory(body)
+        if catalog:
+            items = _attach_outline_templates(catalog, body)
+            return chapter, mark_outline_chapters(retain_lettered_children(items))
+        body = _explode_enum_lines(body)
+
+    lines = _candidate_lines(body or raw, whole_doc=not bool(body))
+    candidates = _outline_from_candidates(lines)
+    items = _attach_outline_templates(candidates, body or _template_region(raw) or raw)
+    # 仅正文推断路径需要根据表单内容修正报价来源。
     for item in items:
         if item.kind == "quote" and looks_like_quote_form(item.body or ""):
             item.source = "copy"
@@ -2136,8 +2119,6 @@ def has_invite_format_chapter(chapter: str) -> bool:
 
 def titles_from_format_text(text: str) -> list[OutlineItem]:
     """知识库格式摘录：只要目录标题，不要函/表正文。"""
-    from api.services.tenders.categories import is_volume_label
-
     _, items = extract_outline(text)
     out: list[OutlineItem] = []
     for item in items:
@@ -2246,21 +2227,6 @@ def _looks_like_ocr_garbage(text: str) -> bool:
         return True
     n = compact_title(raw)
     return bool(re.search(r"\.html|操作手册", n, re.I))
-
-
-_PROTECTED_DATE_LABEL = re.compile(
-    r"成立时间|成立日期|经营期限|营业期限|授权期限|缺陷责任期|有效期届满|有效期|工期|成立|经营|营业|授权|缺陷责任"
-)
-
-
-def protected_date_label(text: str, start: int, end: int) -> str:
-    before = text[max(0, start - 12):start].rsplit("\n", 1)[-1]
-    after = text[end:end + 12].split("\n", 1)[0]
-    if re.search(r"(?:签订日期|签署日期|投标日期|投标时间|(?<![\u4e00-\u9fff])日期)\s*[:：]?\s*$", before):
-        return ""
-    matches = list(_PROTECTED_DATE_LABEL.finditer(before))
-    hit = matches[-1] if matches else _PROTECTED_DATE_LABEL.search(after)
-    return hit.group() if hit else ""
 
 
 def fill_copy_blanks(
@@ -2515,9 +2481,11 @@ def fill_copy_blanks(
                 out,
                 count=1,
             )
+            # 同一页可能另有报价、履约保证金等空位，只填投标保证金紧邻的小写栏。
             out = re.sub(
-                r"([（(]¥)\s*[）)])",
-                rf"\g<1>{pair.group(2)}）",
+                r"(投标保证金[：: \t　]*(?:人民币(?:（大写）[：:]?)?)?"
+                r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元整角分 \t　]*[（(]¥)[ \t　]*([）)])",
+                rf"\g<1>{pair.group(2)}\g<2>",
                 out,
                 count=1,
             )

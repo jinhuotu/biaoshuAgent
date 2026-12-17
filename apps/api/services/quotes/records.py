@@ -10,18 +10,23 @@ from uuid import uuid4
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.services.permissions import user_is_admin
+from api.services.quotes.access import authorize_record, can_see_cost, redact_lines
 from api.services.quotes.assemble import _dump_line, pending_price_count
 from api.services.quotes.contract import PURPOSE_STOP, default_rates_dict, normalize_purpose
 from api.services.quotes.costing import apply_costing
 from api.services.quotes.decide import apply_scheme_to_lines, build_schemes, pick_scheme
 from api.services.quotes.excel import write_quote_xlsx
 from api.services.quotes.library import quotes_output_dir
-from api.services.quotes.schema import GenerateQuoteIn, QuoteLineIn
+from api.services.quotes.schema import GenerateQuoteIn, QuoteLineIn, load_quote_lines
 from api.services.quotes.verify import apply_amount_fixes, verify_lines
 from common.errors import AppError, ErrorCode
 from common.times import to_epoch_ms
 from db.models.quote import QuoteRecord
 from db.models.user import User
+
+# 兼容旧的记录读取入口，新调用方直接使用 quotes.schema.load_quote_lines。
+_lines_load = load_quote_lines
 
 
 def _lines_dump(lines: list[QuoteLineIn] | list[dict]) -> list[dict]:
@@ -43,20 +48,6 @@ def _lines_dump(lines: list[QuoteLineIn] | list[dict]) -> list[dict]:
     return out
 
 
-def _lines_load(raw) -> list[QuoteLineIn]:
-    if not isinstance(raw, list):
-        return []
-    rows: list[QuoteLineIn] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        try:
-            rows.append(QuoteLineIn.model_validate(item))
-        except Exception:
-            continue
-    return rows
-
-
 def _xlsx_ok(name: str) -> bool:
     file_name = (name or "").strip()
     if not file_name:
@@ -74,36 +65,6 @@ def _unlink_xlsx(name: str) -> None:
             path.unlink()
     except OSError:
         pass
-
-
-def can_see_cost(user: User | None) -> bool:
-    if user is None:
-        return False
-    from api.deps import user_is_admin
-
-    return user_is_admin(user)
-
-
-def _redact_lines(lines: list) -> list:
-    out = []
-    for row in lines:
-        if not isinstance(row, dict):
-            out.append(row)
-            continue
-        item = dict(row)
-        item["costPrice"] = 0
-        item.pop("costAmount", None)
-        out.append(item)
-    return out
-
-
-def _redact_summary(summary: dict | None) -> dict | None:
-    if not isinstance(summary, dict):
-        return summary
-    data = dict(summary)
-    for key in ("materialCost", "laborCost", "measureFee", "manageFee", "costExTax", "costIncTax", "profit"):
-        data.pop(key, None)
-    return data
 
 
 def record_to_dict(
@@ -150,7 +111,7 @@ def record_to_dict(
     }
     if include_lines:
         lines = row.lines_json if isinstance(row.lines_json, list) else []
-        data["lines"] = _redact_lines(lines) if hide_cost else lines
+        data["lines"] = redact_lines(lines) if hide_cost else lines
     return data
 
 
@@ -382,23 +343,16 @@ async def _get_row(db: AsyncSession, public_id: str) -> QuoteRecord:
     return row
 
 
-def _assert_owner(row: QuoteRecord, user: User, *, admin: bool) -> None:
-    if admin:
-        return
-    if int(row.user_id) != int(user.id):
-        raise AppError(ErrorCode.FORBIDDEN, "只能操作本人的报价记录", status_code=403)
-
-
 async def get_record(
     db: AsyncSession,
     public_id: str,
     *,
     user: User,
-    admin: bool,
+    admin: bool | None = None,
 ) -> dict[str, object]:
     row = await _get_row(db, public_id)
-    _assert_owner(row, user, admin=admin)
-    return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user) or admin)
+    authorize_record(row, user, admin=admin)
+    return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user))
 
 
 async def load_owned(
@@ -451,10 +405,10 @@ async def delete_record(
     public_id: str,
     *,
     user: User,
-    admin: bool,
+    admin: bool | None = None,
 ) -> dict[str, object]:
     row = await _get_row(db, public_id)
-    _assert_owner(row, user, admin=admin)
+    admin = authorize_record(row, user, admin=admin)
     if (getattr(row, "status", None) or "draft") == "locked" and not admin:
         raise AppError(ErrorCode.CONFLICT, "已签认锁定的报价不能删除", status_code=409)
     _unlink_xlsx(row.xlsx_file)
@@ -473,8 +427,6 @@ async def clear_mine(
     clauses = [QuoteRecord.user_id == int(user.id)]
     if purpose:
         clauses.append(QuoteRecord.purpose == normalize_purpose(purpose))
-    from api.deps import user_is_admin
-
     admin = user_is_admin(user)
     rows = (await db.execute(select(QuoteRecord).where(and_(*clauses)))).scalars().all()
     ids: list[str] = []
@@ -495,11 +447,11 @@ async def rewrite_xlsx(
     public_id: str,
     *,
     user: User,
-    admin: bool,
+    admin: bool | None = None,
 ) -> dict[str, object]:
     row = await _get_row(db, public_id)
-    _assert_owner(row, user, admin=admin)
-    lines = _lines_load(row.lines_json)
+    authorize_record(row, user, admin=admin)
+    lines = load_quote_lines(row.lines_json)
     if not lines:
         raise AppError(ErrorCode.VALIDATION, "该记录没有保存明细，无法重新导出", status_code=422)
     purpose = normalize_purpose(getattr(row, "purpose", None) or "quote")
@@ -525,7 +477,7 @@ async def rewrite_xlsx(
     row.unmatched = pending_price_count([ln.model_dump() for ln in lines])
     await db.commit()
     await db.refresh(row)
-    return record_to_dict(row, see_cost=can_see_cost(user) or admin)
+    return record_to_dict(row, see_cost=can_see_cost(user))
 
 
 async def lock_record(
@@ -533,11 +485,11 @@ async def lock_record(
     public_id: str,
     *,
     user: User,
-    admin: bool,
+    admin: bool | None = None,
     unlock: bool = False,
 ) -> dict[str, object]:
     row = await _get_row(db, public_id)
-    _assert_owner(row, user, admin=admin)
+    admin = authorize_record(row, user, admin=admin)
     if unlock:
         if not admin:
             raise AppError(ErrorCode.FORBIDDEN, "只有管理员可以解除签认", status_code=403)
@@ -546,9 +498,9 @@ async def lock_record(
         row.locked_by = ""
         await db.commit()
         await db.refresh(row)
-        return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user) or admin)
+        return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user))
     if (getattr(row, "status", None) or "draft") == "locked":
-        return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user) or admin)
+        return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user))
     lines = row.lines_json if isinstance(row.lines_json, list) else []
     pending = pending_price_count(lines)
     if pending:
@@ -562,7 +514,7 @@ async def lock_record(
     row.locked_by = (user.username or "")[:64]
     await db.commit()
     await db.refresh(row)
-    return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user) or admin)
+    return record_to_dict(row, include_lines=True, see_cost=can_see_cost(user))
 
 
 async def get_record_by_file(
@@ -570,7 +522,7 @@ async def get_record_by_file(
     file_name: str,
     *,
     user: User,
-    admin: bool,
+    admin: bool | None = None,
 ) -> QuoteRecord:
     name = (file_name or "").strip().replace("\\", "/").split("/")[-1]
     row = (
@@ -578,5 +530,5 @@ async def get_record_by_file(
     ).scalar_one_or_none()
     if row is None:
         raise AppError(ErrorCode.NOT_FOUND, "报价文件不存在", status_code=404)
-    _assert_owner(row, user, admin=admin)
+    authorize_record(row, user, admin=admin)
     return row

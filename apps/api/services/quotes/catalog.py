@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-from api.services.tenders.quote import _q
-from api.services.tenders.tables import quote_role
+from api.services.document_rules.quote_headers import quote_role
+from api.services.document_rules.quote_sheet import parse_money
 from api.services.quotes.packs import QuotePack, load_pack
 
 _TWO = Decimal("0.01")
@@ -88,9 +88,9 @@ def _row_item(cells: list[object], mapping: dict[str, int], source: str, pack: Q
         return None
     spec = _txt(_cell(cells, mapping.get("spec")))
     unit = pack.normalize_unit(_cell(cells, mapping.get("unit"))) or pack.fallback_unit()
-    price = _q(_cell(cells, mapping.get("price")))
-    cost = _q(_cell(cells, mapping.get("cost_price")))
-    sell = _q(_cell(cells, mapping.get("sell_price")))
+    price = parse_money(_cell(cells, mapping.get("price")))
+    cost = parse_money(_cell(cells, mapping.get("cost_price")))
+    sell = parse_money(_cell(cells, mapping.get("sell_price")))
     if price <= 0:
         price = sell if sell > 0 else cost
     if price <= 0:

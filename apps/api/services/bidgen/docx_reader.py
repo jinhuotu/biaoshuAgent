@@ -24,6 +24,7 @@ class DocBlock:
     level: int = 0  # 0 = 普通正文；1..9 = 标题层级
     rows: list[list[str]] = field(default_factory=list)
     form: str = ""  # 段落含下划线时：带横线标记的原文（见 document_model.UNDERLINE_START）；否则为空
+    number_id: str = ""
 
 
 def _run_underlined(run: ElementTree.Element) -> bool:
@@ -123,13 +124,18 @@ def read_docx_blocks(path: Path) -> list[DocBlock]:
                 level = value + 1 if value < 9 else 0
             blocks.append(
                 DocBlock(kind="paragraph", text=text, style=style_names.get(style_id, style_id), level=level,
-                         form=_paragraph_form(element))
+                         form=_paragraph_form(element), number_id=_number_id(element))
             )
         elif element.tag == f"{_W}tbl":
             rows = _table_rows(element)
             if rows:
                 blocks.append(DocBlock(kind="table", rows=rows))
     return blocks
+
+
+def _number_id(element):
+    node = element.find(f"{_W}pPr/{_W}numPr/{_W}numId")
+    return node.get(f"{_W}val", "") if node is not None else ""
 
 
 def template_paragraph(block: DocBlock) -> dict:

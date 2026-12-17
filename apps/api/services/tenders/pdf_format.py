@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-import shutil
 from copy import deepcopy
-from math import ceil
 from pathlib import Path
 
 from docx import Document
@@ -14,7 +12,80 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
+from api.services.tenders import format_source
+from api.services.tenders.format_source import (
+    _format_source_mark,
+    _format_file_kind,
+    _usable_format as _usable_format,
+    _slice_word_format as _slice_word_format,
+)
+from api.services.tenders.format_index import (
+    _is_toc_heading,
+    _toc_row_label,
+    toc_block_ids,
+    _outline_level,
+    _TOC_PIECE,
+    _title_keys,
+    _norm_toc as _norm_toc,
+    _strip_toc_no,
+    _toc_heading_hit,
+)
+from api.services.tenders.form_values import (
+    _swap_tokens,
+    _cell_plain,
+    _HINTS as _HINTS,
+    _hint_value as _hint_value,
+    _fill_hints,
+    _MIXED_HINTS as _MIXED_HINTS,
+    _mixed_hint_re as _mixed_hint_re,
+    _fill_mixed_hints,
+    _replace_span as _replace_span,
+    _valid_days_text,
+    _fill_para_blanks,
+    _declared_person_actor,
+    _person_actor_before,
+    _inline_field_value,
+    _following_inline_unit as _following_inline_unit,
+    _inline_blank_records as _inline_blank_records,
+    _fill_label_gap,
+)
+from api.services.tenders.word_structure import _styled_p
 from api.services.tenders.assets import tender_invitations_dir
+from api.services.tenders.form_blanks import (
+    _BLANK_CHARS as _BLANK_CHARS,
+    _CELL_LABELS as _CELL_LABELS,
+    _CONTACT_LABELS,
+    _EMBEDDED_LABEL_FIELDS as _EMBEDDED_LABEL_FIELDS,
+    _LABEL_ATTRS as _LABEL_ATTRS,
+    _LABEL_FIELDS,
+    _LABEL_PATTERN,
+    _PERSON_GENERIC_FIELDS,
+    _PERSON_SCOPED_FIELDS as _PERSON_SCOPED_FIELDS,
+    _SEAL_WORDS as _SEAL_WORDS,
+    _STAMP as _STAMP,
+    _UNASSIGNED_PERSON_LABELS,
+    _blank_ranges,
+    _blank_text,
+    _blank_tokens,
+    _date_value as _date_value,
+    _el_text,
+    _fill_date_placeholders,
+    _fill_font_half as _fill_font_half,
+    _fill_line_cursor as _fill_line_cursor,
+    _fill_line_width as _fill_line_width,
+    _fit_filled_run as _fit_filled_run,
+    _inline_label_field,
+    _layout_tab as _layout_tab,
+    _protect_following_form_label as _protect_following_form_label,
+    _relax_signature_flow,
+    _run_text,
+    _run_under,
+    _set_run_text,
+    _signature_flow_field,
+    _tab_role as _tab_role,
+    _vis_width,
+    _write_blank_span,
+)
 from api.services.tenders.outline import _FORMAT_HEAD, _slice_format
 
 logger = logging.getLogger("api.tenders.pdf_format")
@@ -50,10 +121,19 @@ def format_page_span(text: str) -> tuple[int, int] | None:
 
 
 def format_docx_path(invitation_id: str) -> Path | None:
-    invite_id = (invitation_id or "").strip()
-    if not re.fullmatch(r"[a-f0-9]{10,16}", invite_id):
-        return None
-    return tender_invitations_dir() / f"{invite_id}.format.docx"
+    return format_source.format_docx_path(invitation_id, directory=tender_invitations_dir)
+
+
+def prepare_word_format_docx(src: Path, invitation_id: str) -> str:
+    return format_source.prepare_word_format_docx(src, invitation_id, path_for=format_docx_path)
+
+
+def _word_format_file(invitation_id: str) -> Path | None:
+    return format_source.word_format_file(invitation_id, path_for=format_docx_path)
+
+
+def format_paste_source(invitation_id: str) -> str:
+    return format_source.format_paste_source(invitation_id, resolve=_word_format_file)
 
 
 def prepare_format_docx(pdf: Path, text: str, invitation_id: str) -> str:
@@ -270,14 +350,6 @@ def _page_text(page: list) -> str:
     return "\n".join(_el_text(el) for el in page)
 
 
-def _el_text(el) -> str:
-    parts: list[str] = []
-    for node in el.iter(qn("w:t")):
-        if node.text:
-            parts.append(node.text)
-    return "".join(parts)
-
-
 def _meaningful_lines(text: str) -> list[str]:
     out: list[str] = []
     for raw in (text or "").splitlines():
@@ -329,13 +401,8 @@ def _is_title_only(lines: list[str]) -> bool:
 
 def fill_pasted_format(doc: Document, brief, media: dict | None = None) -> None:
     """封面横线按招标书原位补上，并把单位/项目/电话地址填进空位。"""
-    from api.services.tenders.document import (
-        _add_form_pad,
-        _clear_runs,
-        _form_run,
-        _set_word_wrap,
-        _ymd,
-    )
+    from api.services.tenders.word_bookmarks import _clear_runs
+    from api.services.tenders.word_fields import _add_form_pad, _form_run, _set_word_wrap, _ymd
 
     _flatten_split_tables(doc, brief, _clear_runs, _form_run)
     paras = list(doc.paragraphs)
@@ -425,29 +492,6 @@ def _cover_field(para, label, value, blank, clear_runs, form_run, add_pad) -> No
         form_run(para, value, underline=True)
         return
     add_pad(para, blank)
-
-
-def _swap_tokens(el, brief) -> None:
-    pairs = []
-    for needle, value in (
-        ("（项目名称）", (brief.projectName or "").strip()),
-        ("(项目名称)", (brief.projectName or "").strip()),
-        ("（招标人名称）", (brief.tenderer or "").strip()),
-        ("（投标人名称）", (brief.bidderName or "").strip()),
-        ("（采购人名称）", (brief.tenderer or "").strip()),
-    ):
-        if value:
-            pairs.append((needle, value))
-    if not pairs:
-        return
-    for node in el.iter(qn("w:t")):
-        if not node.text:
-            continue
-        s = node.text
-        for needle, value in pairs:
-            if needle in s:
-                s = s.replace(needle, value)
-        node.text = s
 
 
 def _fill_sign_para(para, brief, clear_runs, form_run, set_wrap) -> None:
@@ -664,10 +708,6 @@ def _flatten_split_tables(doc: Document, brief, clear_runs, form_run) -> None:
                 if junk.tag == qn("w:p") and not _el_text(junk).strip():
                     parent.remove(junk)
                 junk = nxt_junk
-
-
-def _cell_plain(tc) -> str:
-    return re.sub(r"\s+", "", "".join(t.text or "" for t in tc.iter(qn("w:t"))))
 
 
 def _swap_table_for_lines(tbl, doc: Document, brief, form_run) -> None:
@@ -914,95 +954,12 @@ def _convert_pages(pdf: Path, dest: Path, start: int, end: int) -> None:
     convert_pdf_to_docx(sliced, dest)
 
 
-def _format_source_mark(dest: Path) -> Path:
-    return dest.with_name(dest.name + ".source")
-
-
-def prepare_word_format_docx(src: Path, invitation_id: str) -> str:
-    """从上传的 Word 里把投标文件格式章原样切出来，供预览和按本标生成。"""
-    dest = format_docx_path(invitation_id)
-    if dest is None or not src.is_file() or src.suffix.lower() != ".docx":
-        return ""
-    from api.services.tenders.slice_rules import SLICE_MARK
-
-    mark = _format_source_mark(dest)
-    if (
-        dest.is_file()
-        and dest.stat().st_size > 1000
-        and mark.is_file()
-        and mark.read_text(encoding="utf-8").strip() == SLICE_MARK
-    ):
-        return "已从 Word 原样截出投标文件格式章"
-    try:
-        _slice_word_format(src, dest)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("slice word format failed: %s", exc)
-        dest.unlink(missing_ok=True)
-        mark.unlink(missing_ok=True)
-        return f"Word 格式章提取失败：{exc}"
-    if not dest.is_file() or dest.stat().st_size < 1000:
-        dest.unlink(missing_ok=True)
-        mark.unlink(missing_ok=True)
-        return "Word 里没有抽到投标文件格式章"
-    mark.write_text(SLICE_MARK, encoding="utf-8")
-    return "已从 Word 原样截出投标文件格式章，预览和按本标生成都用这份原版"
-
-
-def _format_file_kind(dest: Path) -> str:
-    mark = _format_source_mark(dest)
-    try:
-        return mark.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def _usable_format(dest: Path) -> bool:
-    try:
-        return dest.is_file() and dest.stat().st_size > 1000
-    except OSError:
-        return False
-
-
-def _word_format_file(invitation_id: str) -> Path | None:
-    dest = format_docx_path(invitation_id)
-    if dest is None:
-        return None
-    from api.services.tenders.slice_rules import SLICE_MARK
-
-    kind = _format_file_kind(dest) if dest.is_file() else ""
-    if kind == SLICE_MARK and _usable_format(dest):
-        return dest
-    word = dest.parent / f"{(invitation_id or '').strip()}.docx"
-    if word.is_file():
-        note = prepare_word_format_docx(word, invitation_id)
-        if note and "失败" not in note and "没有抽到" not in note and _usable_format(dest):
-            return dest
-    return None
-
-
-def format_paste_source(invitation_id: str) -> str:
-    src = _word_format_file(invitation_id or "")
-    if src is None:
-        return ""
-    try:
-        doc = Document(str(src))
-    except Exception:
-        logger.warning("read format paste cues failed", exc_info=True)
-        return ""
-    lines = []
-    for el in doc.element.body.iter(qn("w:p")):
-        text = "".join(node.text or "" for node in el.iter(qn("w:t"))).strip()
-        if "此处粘贴" in text or "在此粘贴" in text:
-            lines.append(text)
-    return "\n".join(lines)
-
-
 def unify_full_docx(path: Path, brief, *, link_toc: bool = True, preserve_headings: bool = False) -> None:
     """完整标填完商务、技术正文后，共用目录书签和连续页码。"""
-    from api.services.tenders.categories import is_volume_label
-    from api.services.tenders.document import _ensure_header
     from api.services.tenders.format_rules import apply_footer_page_number
     from api.services.tenders.schema import DocumentFormat
+    from api.services.tenders.volume_rules import is_volume_label
+    from api.services.tenders.word_bookmarks import _ensure_header
 
     doc = Document(str(path))
     from api.services.tenders.native_format import ensure_toc_rows
@@ -1010,7 +967,10 @@ def unify_full_docx(path: Path, brief, *, link_toc: bool = True, preserve_headin
 
     native = is_format_start(getattr(brief, 'outlineChapter', ''))
     if native:
-        ensure_toc_rows(doc, brief, volume="full", preserve_headings=preserve_headings)
+        ensure_toc_rows(
+            doc, brief, volume="full", preserve_headings=preserve_headings,
+            resolve_format=_word_format_file,
+        )
     in_front = True
     cover_named = False
     for para in list(doc.paragraphs):
@@ -1050,7 +1010,7 @@ def unify_full_docx(path: Path, brief, *, link_toc: bool = True, preserve_headin
         _link_toc_body(doc, brief, preserve_existing=True)
         _repair_format_table_toc(doc, brief)
     if native:
-        from api.services.tenders.assemble import _fill_toc_pages
+        from api.services.tenders.chapter_render import fill_toc_pages as _fill_toc_pages
         from api.services.tenders.native_format import reconcile_toc_references
 
         # 先修孤儿目录行，再补页码；否则 validate_native_toc 会因为目标书签不存在而抛 422
@@ -1067,14 +1027,20 @@ def assemble_from_word_format(
     catalog_slots=None,
     catalog_media=None,
     catalog_facts=None,
+    confirmed_form=None,
+    confirmed_deadline="",
+    confirmed_price="",
 ):
-    """按本标：填格式章副本。技术标只裁正文，封面目录页码另写；只改标书写明的边距、正文字体和页码。"""
+    """按本标：填格式章副本。融合任务只写已经定位并确认的原件栏位。"""
+    if confirmed_form is not None:
+        confirmed_form.render(brief, confirmed_deadline, confirmed_price, catalog_media or {}, dest)
+        return dest
     from api.services.tenders.native_format import (
-        ensure_toc_rows, fill_native_cover, normalize_bookmarks, original_cover, prefer_native_format,
-        supplement_sections,
+        ensure_toc_rows, fill_native_cover, normalize_bookmarks, original_cover,
     )
+    from api.services.tenders.native_outline import prefer_native_format
 
-    native = prefer_native_format(brief)
+    native = prefer_native_format(brief, resolve_format=_word_format_file)
     if (getattr(brief, "layoutMode", None) or "").strip() != "outline":
         return None
     src = _word_format_file(getattr(brief, "invitationId", "") or "")
@@ -1117,7 +1083,9 @@ def assemble_from_word_format(
         # Preserve the source chapter set: never append absent catalog modules.
         normalize_bookmarks(doc)
         if not tech_front:
-            ensure_toc_rows(doc, brief, volume=vol, preserve_headings=True)
+            ensure_toc_rows(
+                doc, brief, volume=vol, preserve_headings=True, resolve_format=_word_format_file,
+            )
     if kind == "pdf":
         _pull_pdf_blank_lines(doc)
     from api.services.tenders.company_identity import guard_document_subjects
@@ -1169,7 +1137,7 @@ def assemble_from_word_format(
             global_pasted=global_pasted,
         )
     )
-    from api.services.tenders.document import _ensure_header
+    from api.services.tenders.word_bookmarks import _ensure_header
 
     if brief.materialDemands:
         from api.services.tenders.material_intents import enforce_material_outcomes
@@ -1188,7 +1156,7 @@ def assemble_from_word_format(
         linked += _repair_format_table_toc(doc, brief)
     if tech_front:
         _arm_tech_pages(doc, brief)
-        from api.services.tenders.assemble import _fill_toc_pages
+        from api.services.tenders.chapter_render import fill_toc_pages as _fill_toc_pages
         from api.services.tenders.schema import DocumentFormat
 
         page_start = "body"
@@ -1473,25 +1441,6 @@ def _tech_head_level(text: str, el=None) -> int:
     return 0
 
 
-def _outline_level(el) -> int:
-    ppr = el.find(qn("w:pPr"))
-    if ppr is None:
-        return 0
-    outline = ppr.find(qn("w:outlineLvl"))
-    if outline is not None:
-        raw = outline.get(qn("w:val")) or ""
-        if raw.isdigit():
-            return min(3, int(raw) + 1) if int(raw) < 9 else 0
-    style = ppr.find(qn("w:pStyle"))
-    if style is None:
-        return 0
-    val = style.get(qn("w:val")) or ""
-    hit = re.search(r"(\d)", val)
-    if hit and ("heading" in val.lower() or "标题" in val):
-        return min(3, int(hit.group(1)) or 1)
-    return 0
-
-
 def _toc_entry_level(text: str) -> int:
     n = re.sub(r"\s+", "", text or "")
     n = re.sub(r"\d{1,3}$", "", n)
@@ -1508,38 +1457,6 @@ def _mark_outline(el, level: int) -> None:
     node = OxmlElement("w:outlineLvl")
     node.set(qn("w:val"), str(max(0, min(8, int(level) - 1))))
     ppr.append(node)
-
-
-def _styled_p(text: str, *, size_pt: float, bold: bool = False, center: bool = False) -> object:
-    p = OxmlElement("w:p")
-    ppr = OxmlElement("w:pPr")
-    p.append(ppr)
-    if center:
-        jc = OxmlElement("w:jc")
-        jc.set(qn("w:val"), "center")
-        ppr.append(jc)
-    run = OxmlElement("w:r")
-    rpr = OxmlElement("w:rPr")
-    if bold:
-        rpr.append(OxmlElement("w:b"))
-        rpr.append(OxmlElement("w:bCs"))
-    sz = OxmlElement("w:sz")
-    sz.set(qn("w:val"), str(int(size_pt * 2)))
-    rpr.append(sz)
-    sz_cs = OxmlElement("w:szCs")
-    sz_cs.set(qn("w:val"), str(int(size_pt * 2)))
-    rpr.append(sz_cs)
-    fonts = OxmlElement("w:rFonts")
-    fonts.set(qn("w:ascii"), "宋体")
-    fonts.set(qn("w:hAnsi"), "宋体")
-    fonts.set(qn("w:eastAsia"), "宋体")
-    rpr.append(fonts)
-    run.append(rpr)
-    node = OxmlElement("w:t")
-    node.text = text
-    run.append(node)
-    p.append(run)
-    return p
 
 
 def _sect_break(doc: Document):
@@ -1693,8 +1610,8 @@ def _install_tech_front(doc: Document, brief, *, anon: bool, cover_nodes: list |
     """新建技术子集目录，直接关联已定位的正文标题，避开重新匹配编号。"""
     from docx.text.paragraph import Paragraph
 
-    from api.services.tenders.assemble import _write_toc
-    from api.services.tenders.document import _bookmark_paragraph, _subset_bookmarks
+    from api.services.tenders.chapter_render import _write_toc
+    from api.services.tenders.word_bookmarks import _bookmark_paragraph, _subset_bookmarks
     from api.services.tenders.outline import normalize_subset_outline
     from api.services.tenders.schema import DocumentFormat, OutlineItem
 
@@ -1804,7 +1721,7 @@ def scrub_anonymous_docx(path: Path, brief) -> None:
                     _wash_para(Paragraph(node, part), names)
     # XML text in comments, footnotes and drawing labels is not necessarily
     # exposed as paragraph.runs. Scrub all Word XML parts before serialization.
-    from api.services.tenders.technical_render import anonymous_text
+    from api.services.tenders.technical_anonymity import anonymous_text
     for part in doc.part.package.parts:
         element=getattr(part,'_element',None)
         if element is None:continue
@@ -1817,7 +1734,7 @@ def scrub_anonymous_docx(path: Path, brief) -> None:
         for part in _header_footer_parts(section):
             _strip_drawings(part._element)
     _clear_doc_meta(doc)
-    from api.services.tenders.technical_render import prune_unreferenced_images
+    from api.services.tenders.technical_anonymity import prune_unreferenced_images
     prune_unreferenced_images(doc)
     doc.save(str(path))
 
@@ -2201,7 +2118,7 @@ def _drop_invite_chrome(doc: Document) -> None:
 
 def _fix_cover_leader_line(doc: Document) -> None:
     """「投标人或联合体牵头人」转档后常丢下划线，（盖单位章）被甩到下一行。"""
-    from api.services.tenders.document import _form_run
+    from api.services.tenders.word_fields import _form_run
 
     for para in list(doc.paragraphs):
         n = re.sub(r"\s+", "", para.text or "")
@@ -2218,13 +2135,6 @@ def _fix_cover_leader_line(doc: Document) -> None:
                 parent.remove(nxt)
 
 
-def _vis_width(text: str) -> int:
-    n = 0
-    for ch in text or "":
-        n += 1 if ord(ch) < 128 else 2
-    return n
-
-
 def _pad_label(label: str) -> str:
     """冒号对齐到「项目联系人电话（手机号）」那一列。"""
     gap = _vis_width("项目联系人电话（手机号）：") - _vis_width(label)
@@ -2236,7 +2146,7 @@ def _pad_label(label: str) -> str:
 def _centered_field(doc: Document, anchor, label: str, value: str, *, align=None) -> None:
     from docx.text.paragraph import Paragraph
 
-    from api.services.tenders.document import _form_run
+    from api.services.tenders.word_fields import _form_run
 
     new_p = OxmlElement("w:p")
     anchor.addprevious(new_p)
@@ -2250,7 +2160,7 @@ def _fix_contact_lines(doc: Document, brief) -> None:
     """pdf 转 Word 把地址、电话拆成错位的表，邮政编码和邮箱又没有下划线。"""
     from docx.text.paragraph import Paragraph
 
-    from api.services.tenders.document import _form_run, _ymd
+    from api.services.tenders.word_fields import _form_run, _ymd
 
     addr = (getattr(brief, "bidderAddress", "") or "").strip() if brief else ""
     site = (getattr(brief, "bidderWebsite", "") or "").strip() if brief else ""
@@ -2304,55 +2214,6 @@ def _fix_contact_lines(doc: Document, brief) -> None:
         parent = anchor.getparent()
         if parent is not None:
             parent.remove(anchor)
-
-
-def _slice_word_format(src: Path, dest: Path) -> None:
-    from api.services.tenders.slice_rules import cut_format_docx
-
-    cut_format_docx(src, dest)
-
-
-def _is_toc_heading(text: str) -> bool:
-    n = re.sub(r"\s+", "", text or "")
-    return n in {"目录", "目次"} or (n.startswith("目录") and len(n) <= 8)
-
-
-def _toc_row_label(el) -> str | None:
-    """Explicit TOC rows include plain cached page numbers, not just Word fields."""
-    if el.tag != qn("w:p"):
-        return None
-    raw = _el_text(el).strip()
-    from docx.text.paragraph import Paragraph
-
-    lines = [line.strip() for line in Paragraph(el, None).text.splitlines() if line.strip()]
-    if len(lines) > 1 and any(re.search(r"[。；;：:]", line) for line in lines):
-        # A converted first chapter can contain heading tabs followed by its
-        # salutation/body in the same paragraph. It is not a cached TOC row.
-        return None
-    if len(lines) > 1 and all(
-        len(line) <= 70
-        and re.match(r"^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十0-9]+[）)])", line)
-        and not re.search(r"[。；;：:]", line)
-        for line in lines
-    ):
-        return raw
-    style = el.find("w:pPr/w:pStyle", el.nsmap)
-    style_id = style.get(qn("w:val"), "") if style is not None else ""
-    marked = (
-        "PAGEREF" in el.xml
-        or el.find(".//w:r/w:tab", el.nsmap) is not None
-        or el.find(".//w:hyperlink", el.nsmap) is not None
-        or re.match(r"(?:TOC|目录)\s*\d+$", style_id, re.I)
-    )
-    # A title and terminal page cache can be separate runs or a single text run.
-    page = re.search(r"(?:[\s.．·…]+|(?<=[\u4e00-\u9fff）)]))([0-9]{1,4})\s*$", raw)
-    if page and not re.search(r"[。；;：:]", raw):
-        title = raw[: page.start()].rstrip(" .．·…\t")
-        if title and len(title) <= 70:
-            return title
-    if marked:
-        return re.sub(r"[\t\s.．·…]+(?:\d+|待更新)?$", "", raw).strip()
-    return None
 
 
 def _fill_scoring_sections(doc, brief, format_path, slice_kinds, library_facts):
@@ -2498,92 +2359,6 @@ def _remove_cover_toc_residue(doc: Document) -> None:
             body.remove(el)
 
 
-def toc_block_ids(doc: Document) -> list:
-    """Return the entire old directory across page/section breaks, up to body.
-
-    Elements, rather than lxml proxy ids, are returned. Pagination alone is never
-    a boundary: field, tab and plain page-cache rows all belong to the same TOC.
-    """
-    from api.services.tenders.native_format import _cover_signoff
-    from api.services.tenders.outline import toc_title_key
-    from api.services.tenders.word_structure import outline_level
-
-    children = [el for el in doc.element.body if el.tag != qn("w:sectPr")]
-    start = next(
-        (
-            n
-            for n, el in enumerate(children)
-            if el.tag == qn("w:p") and _is_toc_heading(_el_text(el))
-        ),
-        None,
-    )
-    if start is None:
-        return []
-    result = [children[start]]
-    keys = set()
-    for index in range(start + 1, len(children)):
-        el = children[index]
-        if el.tag == qn("w:tbl"):
-            break
-        if el.tag != qn("w:p"):
-            continue
-        raw = _el_text(el).strip()
-        if not raw or _is_toc_heading(raw):
-            result.append(el)
-            if raw:
-                # A second old directory heading starts another set of plain
-                # rows; repeated titles here are not yet body chapters.
-                keys.clear()
-            continue
-        if _cover_signoff(raw):
-            continue
-        row = _toc_row_label(el)
-        key = toc_title_key(raw)
-        # The first body heading may be unstyled and absent from a partial TOC.
-        # Its following salutation, prose or table is positive body evidence.
-        following = next(
-            (
-                node
-                for node in children[index + 1 :]
-                if node.tag == qn("w:tbl") or _el_text(node).strip()
-            ),
-            None,
-        )
-        body_follows = following is not None and (
-            following.tag == qn("w:tbl")
-            or (
-                _toc_row_label(following) is None
-                and bool(re.search(r"[。；;：:]", _el_text(following)))
-                and not _cover_signoff(_el_text(following))
-            )
-        )
-        if row is not None:
-            # A real chapter name can itself end in a number (e.g. ISO9001).
-            # Heading/body evidence wins over an ambiguous plain page-cache suffix.
-            if body_follows and (outline_level(doc, el) or key in keys) and "PAGEREF" not in el.xml:
-                break
-            result.append(el)
-            keys.add(toc_title_key(row))
-            continue
-        if len(raw) > 70 or re.search(r"[。；;：:]", raw):
-            break
-        if key in keys or body_follows:
-            break
-        if outline_level(doc, el):
-            # A plain styled directory entry is still a TOC row if the actual
-            # identically titled body chapter appears later.
-            repeated_later = any(
-                toc_title_key(_el_text(paragraph)) == key
-                for node in children[index + 1 :]
-                for paragraph in node.iter(qn("w:p"))
-            )
-            if not repeated_later:
-                break
-        result.append(el)
-        keys.add(key)
-    return result
-
-
 def _toc_page_index(pages: list[list]) -> int | None:
     for i, page in enumerate(pages):
         lines = [re.sub(r"\s+", "", _el_text(el)) for el in page]
@@ -2594,19 +2369,6 @@ def _toc_page_index(pages: list[list]) -> int | None:
         if len(short) >= 3:
             return i
     return None
-
-
-def _title_keys(title: str) -> list[str]:
-    key = re.sub(r"\s+", "", title or "")
-    key = re.sub(r"^[一二三四五六七八九十百零〇0-9]+、", "", key)
-    key = re.sub(r"^[（(][一二三四五六七八九十0-9]+[)）]", "", key)
-    key = re.sub(r"^\d+(?:\.\d+)+", "", key).lstrip(".、")
-    keys = [key]
-    # 目录写「施工组织格式」，正文标题是「施工组织设计」
-    if key.endswith("格式") and len(key) > 4:
-        keys.append(key[:-2] + "设计")
-        keys.append(key[:-2])
-    return [k for k in keys if len(k) >= 2]
 
 
 def _page_of_title(pages: list[list], title: str) -> int | None:
@@ -2628,12 +2390,6 @@ def _page_of_title(pages: list[list], title: str) -> int | None:
             if best is None or at < best[0]:
                 best = (at, offset)
     return None if best is None else best[1]
-
-
-_TOC_PIECE = re.compile(
-    r"[一二三四五六七八九十]{1,3}、(?:(?![一二三四五六七八九十]{1,3}、|[（(]).)*"
-    r"|[（(][一二三四五六七八九十0-9]+[)）](?:(?![一二三四五六七八九十]{1,3}、|[（(]).)*"
-)
 
 
 def _set_para_plain(el, text: str, *, indent: bool = False, rpr=None) -> None:
@@ -2680,42 +2436,11 @@ def _explode_toc_para(el) -> None:
         prev = new_p
 
 
-def _norm_toc(text: str) -> str:
-    return (
-        text.replace("（", "(")
-        .replace("）", ")")
-        .replace("“", '"')
-        .replace("”", '"')
-    )
-
-
-def _toc_heading_hit(text: str, keys: list[str]) -> bool:
-    if not text or len(text) > 36 or "。" in text or text.endswith(("；", ";")):
-        return False
-    bare = _norm_toc(_strip_toc_no(text))
-    text = _norm_toc(text)
-    # 「中小企业声明函（货物）」与目录「中小企业声明函」是同一条。
-    bare = re.sub(r"[（(](?:货物|工程|服务)[)）]$", "", bare)
-    text = re.sub(r"[（(](?:货物|工程|服务)[)）]$", "", text)
-    from api.services.tenders.outline import toc_title_key
-
-    if any(toc_title_key(bare) == toc_title_key(key) for key in keys if len(key) >= 2):
-        return True
-    for key in sorted((_norm_toc(k) for k in keys), key=len, reverse=True):
-        if len(key) < 4 and key not in {text, bare}:
-            continue
-        if text == key or bare == key:
-            return True
-        if len(key) >= 4 and (text.endswith(key) or bare.endswith(key)) and len(text) <= len(key) + 8:
-            return True
-    return False
-
-
 def _format_toc_targets(doc: Document, brief) -> list[tuple]:
     """按正文位置及原书签编号恢复旧格式章目录的层级依据。"""
     from docx.text.paragraph import Paragraph
 
-    from api.services.tenders.document import _pageref_bookmark
+    from api.services.tenders.word_bookmarks import _pageref_bookmark
     from api.services.tenders.format_rules import peel_toc_lead
     from api.services.tenders.outline import compact_title
     from api.services.tenders.schema import OutlineItem
@@ -2775,9 +2500,12 @@ def _repair_format_table_toc(doc: Document, brief) -> int:
     """补漏项引用，依原编号统一目录缩进，不重编目录或改正文样式。"""
     from docx.text.paragraph import Paragraph
 
-    from api.services.tenders.assemble import _anchor_section
-    from api.services.tenders.document import (
-        _add_pageref_run, _apply_toc_indent, _estimate_bookmark_pages, _subset_bookmarks,
+    from api.services.tenders.chapter_render import _anchor_section
+    from api.services.tenders.word_bookmarks import (
+        _add_pageref_run,
+        _apply_toc_indent,
+        _estimate_bookmark_pages,
+        _subset_bookmarks,
         _set_dot_tab,
     )
     from api.services.tenders.outline import normalize_subset_outline
@@ -2891,8 +2619,11 @@ def _link_toc_body(doc: Document, brief=None, *, preserve_existing: bool = False
         return 0
     from docx.text.paragraph import Paragraph
 
-    from api.services.tenders.document import (
-        _bookmark_paragraph, _estimate_bookmark_pages, _pageref_bookmark, _subset_bookmarks,
+    from api.services.tenders.word_bookmarks import (
+        _bookmark_paragraph,
+        _estimate_bookmark_pages,
+        _pageref_bookmark,
+        _subset_bookmarks,
     )
     from api.services.tenders.outline import toc_title_key
     from api.services.tenders.schema import OutlineItem
@@ -3068,7 +2799,11 @@ def _set_toc_field(doc: Document, el, bookmark: str, num: str, pos: str) -> None
     """目录行：层级缩进、点线制表、PAGEREF。页码写在域结果里，Word 更新域后会重算。"""
     from docx.text.paragraph import Paragraph
 
-    from api.services.tenders.document import _add_pageref_run, _no_underline, _set_dot_leader_font
+    from api.services.tenders.word_bookmarks import (
+        _add_pageref_run,
+        _no_underline,
+        _set_dot_leader_font,
+    )
 
     _strip_toc_page_tail(el)
     # The outer TOC ends after its last PAGEREF result, including on repeated
@@ -3262,7 +2997,7 @@ def _separate_toc_page(doc: Document) -> None:
             break
     if start is None:
         return
-    from api.services.tenders.native_format import _cover_signoff
+    from api.services.tenders.format_index import _cover_signoff
 
     toc_lines: list[str] = []
     boundary = None
@@ -3312,12 +3047,6 @@ def _separate_toc_page(doc: Document) -> None:
     run.append(br)
     br_p.append(run)
     boundary.addprevious(br_p)
-
-
-def _strip_toc_no(text: str) -> str:
-    text = re.sub(r"^[一二三四五六七八九十0-9]+、", "", text)
-    text = re.sub(r"^[（(][一二三四五六七八九十0-9]+[)）]", "", text)
-    return re.sub(r"^\d+(?:\.\d+)+", "", text).lstrip(".、")
 
 
 def _repeats_toc(text: str, toc_lines: list[str]) -> bool:
@@ -3370,18 +3099,6 @@ def _next_is_body(el) -> bool:
                 return False
         nxt = nxt.getnext()
     return False
-
-
-_HINTS = (
-    "（项目名称）", "(项目名称)", "（招标人名称）", "（投标人名称）", "（采购人名称）",
-    "（法定代表人姓名）", "(法定代表人姓名)",
-    "（委托代理人姓名）", "(委托代理人姓名)",
-    "（代理人姓名）", "(代理人姓名)",
-    "（姓名）", "(姓名)",
-    "（身份证号）", "(身份证号)",
-    "（证件号码）", "(证件号码)",
-    "____年____月____日", "年　月　日",
-)
 
 
 _NOTE_LEAD = re.compile(r"^(备注|注)[：:]")
@@ -3659,648 +3376,9 @@ def _self_sign_note(brief):
     return ''
 
 
-def _date_value(brief) -> str:
-    from api.services.tenders.document import _ymd
-
-    year, month, day = _ymd(getattr(brief, "bidDate", "") or "")
-    if not all(part.strip().isdigit() for part in (year, month, day)):
-        return ""
-    return f"{year}年{month}月{day}日"
-
-
-def _hint_value(hint: str, brief, *, before: str = "", after: str = "") -> str:
-    if "项目名称" in hint:
-        return (brief.projectName or "").strip()
-    if "投标人" in hint:
-        return (brief.bidderName or "").strip()
-    if "招标人" in hint or "采购人" in hint:
-        return (brief.tenderer or "").strip()
-    if "年" in hint and "月" in hint and "日" in hint:
-        return _date_value(brief)
-
-    tail = f"{before} {after}"
-    # 授权委托书里两处「（姓名）」：前者法定代表人，后者代理人。
-    # 先看提示语本身，再看「现委托」在前还是「法定代表人」在前。
-    if any(mark in hint for mark in ("委托代理人", "代理人")):
-        return (getattr(brief, "agentName", "") or "").strip()
-    if "法定代表人" in hint:
-        return (getattr(brief, "legalPersonName", "") or "").strip()
-
-    head = before[-24:]
-    rest = after[:48]
-    if "身份证" in hint or "证件号" in hint:
-        if "代理" in tail and "法定代表人" not in tail:
-            return (getattr(brief, "agentIdNo", "") or "").strip()
-        if head.endswith(("身份证号码：", "委托代理人身份证号码：")) or "代理" in head:
-            return (getattr(brief, "agentIdNo", "") or "").strip()
-        return (getattr(brief, "legalPersonIdNo", "") or "").strip()
-
-    if "姓名" in hint:
-        # 「现委托 XXX（姓名）为我方代理人」把第二个（姓名）判给代理人。
-        if "现委托" in head or head.endswith(("委托", "委托的")):
-            return (getattr(brief, "agentName", "") or "").strip()
-        if "现委托" in rest:
-            # 第一处（姓名）在「现委托」之前，仍属法定代表人。
-            pass
-        elif "代理人" in rest[:16] or "为我方" in rest[:16]:
-            return (getattr(brief, "agentName", "") or "").strip()
-        return (getattr(brief, "legalPersonName", "") or "").strip()
-    return (brief.tenderer or "").strip()
-
-
-def _fill_hints(el, brief) -> None:
-    for hint in _HINTS:
-        if all(mark in hint for mark in ("年", "月", "日")):
-            continue  # Dates require a real blank, not bare year/month/day labels.
-        blob = _blank_text(el)
-        positions: list[int] = []
-        start = 0
-        while True:
-            pos = blob.find(hint, start)
-            if pos < 0:
-                break
-            positions.append(pos)
-            start = pos + len(hint)
-        if not positions:
-            continue
-        for pos in reversed(positions):
-            blob = _blank_text(el)
-            # 重新定位该提示语在当前文本中的位置（前序替换可能改变长度）。
-            # 从后往前处理，位置保持稳定。
-            value = _hint_value(
-                hint,
-                brief,
-                before=blob[max(0, pos - 40) : pos],
-                after=blob[pos + len(hint) : pos + len(hint) + 40],
-            )
-            if not value:
-                continue
-            _write_blank_span(el, pos, pos + len(hint), value)
-
-
 _DATE_PLACEHOLDER = re.compile(
     r"[_＿　 \t]*年[_＿　 \t]*月[_＿　 \t]*日[_＿　 \t]*"
 )
-
-_MIXED_HINTS = (
-    "法定代表人姓名", "委托代理人姓名", "代理人姓名", "身份证号", "证件号码", "姓名",
-)
-
-
-def _mixed_hint_re():
-    hints = "|".join(re.escape(f"（{name}）") + "|" + re.escape(f"({name})")
-                     for name in _MIXED_HINTS)
-    return re.compile(r"(?:[_＿]{2,}\s*)?(" + hints + r")(?:\s*[_＿]{2,})?")
-
-
-def _fill_date_placeholders(el, brief, *, notes=None) -> None:
-    """Resolve a labelled year/month/day group across all runs and tabs."""
-    value = _date_value(brief)
-    parts = re.fullmatch(r"(\d{4})年(\d{1,2})月(\d{1,2})日", value or '')
-    if parts is None:
-        return
-    blob = _blank_text(el)
-    year, month, day = map(int, parts.groups())
-    date_pattern = rf"{year}年0?{month}月0?{day}日"
-    invalid = list(re.finditer(r"(?:成立时间|成立日期)\s*[:：]\s*(?P<value>"
-                               + date_pattern + r")(?!\d)", blob))
-    established = str(getattr(brief, "companyEstablished", "") or "").strip()
-    if invalid and not re.fullmatch(date_pattern, established):
-        logger.warning("成立时间被误填，已回退")
-        if notes is not None and "成立时间 无依据，已留空" not in notes:
-            notes.append("成立时间 无依据，已留空")
-        for match in reversed(invalid):
-            _write_blank_span(el, *match.span("value"), "")
-        blob = _blank_text(el)
-    pattern = re.compile(r"(?<![0-9])(?P<year>[_＿ \t\u3000]*)年(?P<month>[_＿ \t\u3000]*)月(?P<day>[_＿ \t\u3000]*)日(?P<tail>[_＿]*)")
-    edits = []
-    from api.services.tenders.outline import protected_date_label
-
-    for match in pattern.finditer(blob):
-        label = protected_date_label(blob, match.start(), match.end())
-        if label:
-            warning = f"{label} 无依据，已留空"
-            if notes is not None and warning not in notes:
-                notes.append(warning)
-            continue
-        gaps = [match.group(name) for name in ('year','month','day')]
-        if not any(gaps) and not re.fullmatch(r'(?:日期[:：]?)?年月日', re.sub(r'\s+','',blob)):
-            continue
-        for name, number in zip(('year','month','day'), parts.groups()):
-            edits.append((*match.span(name), number))
-        if match.group('tail'):
-            edits.append((*match.span('tail'), ''))
-    for start, end, number in reversed(edits):
-        _write_blank_span(el, start, end, number)
-
-
-def _fill_mixed_hints(el, brief) -> None:
-    """下划线+括号混排占位（____（姓名）____）整体替换成实际值。"""
-    pattern = _mixed_hint_re()
-    blob = _blank_text(el)
-    matches = list(pattern.finditer(blob))
-    if not matches:
-        return
-    for match in reversed(matches):
-        raw = match.group(0)
-        if not (raw.startswith(("_", "＿")) or raw.rstrip().endswith(("_", "＿"))):
-            # 两头都没有下划线的裸括号提示留给 _fill_hints 处理。
-            continue
-        hint = match.group(1)
-        pos = match.start(1)
-        value = _hint_value(
-            hint,
-            brief,
-            before=blob[max(0, pos - 40) : pos],
-            after=blob[pos + len(hint) : pos + len(hint) + 40],
-        )
-        if not value:
-            if any(mark in hint for mark in ("委托代理人", "代理人", "身份证号", "证件号")):
-                _write_blank_span(el, match.start(), match.end(), "________")
-            continue
-        _write_blank_span(el, match.start(), match.end(), value)
-
-
-_BLANK_CHARS = " _＿\u3000\t"
-
-
-def _blank_tokens(el):
-    """Use one coordinate system for text and tabs; breaks/objects are barriers."""
-    walked = 0
-    for run in el.iter(qn("w:r")):
-        for node in run:
-            if node.tag == qn("w:rPr"):
-                continue
-            text = (node.text or "") if node.tag == qn("w:t") else (
-                "\t" if node.tag == qn("w:tab") else "\n"
-            )
-            if text:
-                yield run, node, walked, walked + len(text), text
-                walked += len(text)
-
-
-def _blank_text(el) -> str:
-    return "".join(token[4] for token in _blank_tokens(el))
-
-
-def _tab_role(token, blob, tokens):
-    """Classify tabs by their position inside a label, slot or field boundary."""
-    run,node,start,end,_ = token
-    if node.tag != qn('w:tab'):
-        return None
-    if _run_under(run):
-        return 'slot'
-    previous = next((t for t in reversed(tokens) if t[3] <= start and t[4].strip()), None)
-    # A label's literal prefix and suffix may have an alignment tab between
-    # them. Unlike a field separator, neither side is an underline slot/value.
-    if previous and previous[1].tag == qn('w:t') and not _run_under(previous[0]):
-        prefix = previous[4].strip()
-        suffix = ''
-        for following in tokens:
-            if following[2] < end:
-                continue
-            if following[1].tag != qn('w:t') or _run_under(following[0]):
-                break
-            suffix += following[4]
-            if re.search(r'[:：]', suffix):
-                if prefix and not re.search(r'[:：。；;!?！？]', prefix):
-                    return 'label'
-                break
-    tail = blob[end:].split('\n',1)[0].lstrip(' \t\u3000')
-    # Tabs embedded in one blank span (or before date-unit glyphs) are slot
-    # padding, not a boundary between two labelled columns.
-    padding = tail.startswith(('_','＿')) or bool(re.match(r'^[年月日](?:[\d年月日 _＿\t\u3000]|$)',tail))
-    return 'boundary' if tail and not padding else 'slot'
-
-
-def _layout_tab(token, blob):
-    return _tab_role(token, blob, list(_blank_tokens(token[0].getparent()))) in {'label','boundary'}
-
-
-def _write_blank_span(el, start: int, end: int, value: str) -> None:
-    """Write in the original underline run; retain layout tabs and fixed labels."""
-    if value is None:
-        return
-    tokens = list(_blank_tokens(el))
-    blob = "".join(t[4] for t in tokens)
-    def blank_at(index):
-        if blob[index] not in _BLANK_CHARS:
-            return False
-        return blob[index] != '\t' or any(t[2] <= index < t[3] and not _layout_tab(t,blob)
-                                          for t in tokens)
-    while start > 0 and blank_at(start - 1):
-        start -= 1
-    while end < len(blob) and blank_at(end):
-        end += 1
-    while start < end and blob[start] == '\t' and not blank_at(start):
-        start += 1
-    while end > start and blob[end-1] == '\t' and not blank_at(end-1):
-        end -= 1
-    # A plain tab separates fields/columns. An underlined tab is the blank
-    # itself, and is replaced with the value rather than retained beside it.
-    selected = [t for t in tokens if t[2] < end and t[3] > start
-                and not _layout_tab(t,blob)]
-    if start == end:
-        selected = [t for t in tokens if t[2] <= start < t[3]][:1]
-    if any(t[1].tag not in {qn("w:t"), qn("w:tab")} for t in selected):
-        return
-    raw_blank = blob[start:end]
-    after = blob[end:]
-    # An underline tab can also advance the following label to its original
-    # column. Retain that existing tab as non-underlined layout, not a new tab
-    # or an empty underline beside the value. Hint text is not layout padding.
-    # A fixed label may be split across several runs. Inspect its original blob
-    # coordinates, before mutation (the next value may already be filled).
-    fixed_parts = []
-    filled_sizes = getattr(el.getroottree().getroot(), '_original_fill_sizes', {})
-    for run, node, a, b, text in tokens:
-        if b <= end:
-            continue
-        if node.tag == qn('w:tab') and _tab_role((run,node,a,b,text),blob,tokens) == 'label':
-            fixed_parts.append(' ')
-            continue
-        if node.tag != qn('w:t'):
-            break
-        part = text[max(0, end-a):]
-        if run in filled_sizes:
-            break
-        fixed_parts.append(part)
-        if re.search(r'[:：]', part):
-            break
-    fixed_label = ''.join(fixed_parts).strip()
-    tab_defs = el.findall('w:pPr/w:tabs/w:tab', el.nsmap)
-    column_boundary = (any(tab.get(qn('w:val'),'left') != 'clear' for tab in tab_defs)
-                       and bool(fixed_label)
-                       and not fixed_label.startswith(('(', '（', '[', '【', '{'))
-                       and bool(re.search(r'[:：]', fixed_label)))
-    alignment = after.startswith('\t') or column_boundary
-    saved_tabs = [t[1] for t in selected if t[1].tag == qn('w:tab') and _run_under(t[0])]
-    if not raw_blank or re.sub(r'[ _＿\u3000\t]', '', raw_blank) or not alignment:
-        saved_tabs = []
-    elif column_boundary:
-        # One dual-purpose tab restores the next column. Other blank tabs are
-        # underline padding, not additional column jumps.
-        saved_tabs = saved_tabs[-1:]
-    boundary_wrap = False
-    if saved_tabs and column_boundary:
-        x, advance, line_edge = _fill_line_cursor(el, [t for t in tokens if t[3] <= start])
-        label_half = _fill_font_half(saved_tabs[-1].getparent(), el)
-        label_width = _vis_width(fixed_label) * label_half * 5
-        boundary_wrap = advance(x) + label_width > line_edge
-    host = next((t[0] for t in selected if _run_under(t[0])),
-                selected[0][0] if selected else None)
-    if host is None:
-        last = next(reversed(list(el.iter(qn('w:r')))), None)
-        if last is not None and value:
-            host = OxmlElement('w:r')
-            rpr = last.find(qn('w:rPr'))
-            if rpr is not None:
-                host.append(deepcopy(rpr))
-            _set_run_text(host, value.strip())
-            last.addnext(host)
-            _fit_filled_run(el, host)
-        return
-    # Split only substantive prefix/suffix content that shares the host run.
-    # The original run remains the value's physical anchor and keeps its rPr.
-    owned = [t for t in tokens if t[0] is host]
-    for left in (True, False):
-        piece = OxmlElement('w:r')
-        rpr = host.find(qn('w:rPr'))
-        if rpr is not None:
-            piece.append(deepcopy(rpr))
-        for _, node, a, b, text in owned:
-            part = text[:max(0, start - a)] if left else text[max(0, end - a):]
-            # Full tabs/breaks outside the blank retain their original OOXML.
-            if part:
-                clone = deepcopy(node)
-                if clone.tag == qn('w:t'):
-                    clone.text = part
-                    clone.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
-                piece.append(clone)
-        if len(piece) > (1 if piece.find(qn('w:rPr')) is not None else 0):
-            if left:
-                host.addprevious(piece)
-            else:
-                host.addnext(piece)
-    for run, node, a, _, text in selected:
-        if run is host:
-            continue
-        if node.tag == qn('w:tab'):
-            run.remove(node)
-        else:
-            node.text = text[:max(0, start - a)] + text[max(0, end - a):]
-    for child in list(host):
-        if child.tag != qn('w:rPr'):
-            host.remove(child)
-    blank = "".join(c for c in blob[start:end] if c in _BLANK_CHARS)
-    if blank:
-        rpr = host.find(qn("w:rPr"))
-        if rpr is None:
-            rpr = OxmlElement("w:rPr")
-            host.insert(0, rpr)
-        if not _run_under(host):
-            underline = rpr.find(qn("w:u"))
-            if underline is None:
-                underline = OxmlElement("w:u")
-                rpr.append(underline)
-            underline.set(qn("w:val"), "single")
-        for fit in list(rpr.findall(qn("w:fitText"))):
-            rpr.remove(fit)
-    _set_run_text(host, value.strip())
-    for run in {t[0] for t in selected} - {host}:
-        if all(child.tag == qn('w:rPr') or (child.tag == qn('w:t') and not child.text) for child in run):
-            run.getparent().remove(run)
-    # Repair the legacy shape: empty underlined run + separately appended value.
-    following = host.getnext()
-    if blank and value and following is not None and following.tag == qn('w:r'):
-        existing = _run_text(following).strip()
-        suffix = existing[len(value.strip()):].strip() if existing.startswith(value.strip()) else ''
-        if (suffix and re.fullmatch(r'[（(](?:盖单位(?:公)?章|盖章|签字(?:或盖章)?|签章)[）)]',suffix)
-                and all(child.tag in {qn('w:rPr'),qn('w:t')} for child in following)):
-            _set_run_text(following, suffix)
-        if _run_text(following).strip() == value.strip() and all(child.tag in {qn('w:rPr'),qn('w:t')} for child in following):
-            following.getparent().remove(following)
-            following = host.getnext()
-            while following is not None and following.tag == qn('w:r') and _run_under(following):
-                if any(child.tag not in {qn('w:rPr'),qn('w:t'),qn('w:tab')} for child in following):
-                    break
-                if re.sub(r'[\s_＿]', '', _run_text(following)):
-                    break
-                extra = following
-                following = following.getnext()
-                extra.getparent().remove(extra)
-    if not value:
-        host.getparent().remove(host)
-    else:
-        if saved_tabs:
-            carrier = OxmlElement('w:r')
-            rpr = deepcopy(host.find(qn('w:rPr')))
-            if rpr is None:
-                rpr = OxmlElement('w:rPr')
-            underline = rpr.find(qn('w:u'))
-            if underline is None:
-                underline = OxmlElement('w:u')
-                rpr.append(underline)
-            underline.set(qn('w:val'),'none')
-            carrier.append(rpr)
-            carrier._fill_alignment_carrier = True
-            carrier._fill_layout_boundary = bool(column_boundary)
-            if boundary_wrap:
-                # The source tab leaves no room for the complete next label.
-                # Restore its natural next-line position, rather than letting
-                # Word wrap the tab itself and advance a second time there.
-                carrier.append(OxmlElement('w:br'))
-            else:
-                for tab in saved_tabs:
-                    carrier.append(tab)
-            host.addnext(carrier)
-        _fit_filled_run(el, host)
-
-
-def _fill_font_half(run, para):
-    for source in [run, para.find(qn('w:pPr'))]:
-        size = source.find('w:rPr/w:sz', source.nsmap) if source is not None else None
-        if size is not None and size.get(qn('w:val'), '').isdigit():
-            return int(size.get(qn('w:val')))
-    styles = getattr(para.getroottree().getroot(),'_fill_styles',None)
-    if styles is not None:
-        references = [ref for ref in (run.find('w:rPr/w:rStyle',run.nsmap),para.find('w:pPr/w:pStyle',para.nsmap)) if ref is not None]
-        for reference in references + [None]:
-            key = reference.get(qn('w:val')) if reference is not None else 'Normal'
-            visited = set()
-            while key and key not in visited:
-                visited.add(key)
-                style = next((s for s in styles.findall(qn('w:style')) if s.get(qn('w:styleId'))==key),None)
-                if style is None:break
-                size = style.find('w:rPr/w:sz',style.nsmap)
-                if size is not None and size.get(qn('w:val'),'').isdigit():
-                    return int(size.get(qn('w:val')))
-                parent = style.find(qn('w:basedOn'))
-                key = parent.get(qn('w:val')) if parent is not None else ''
-        size = styles.find('w:docDefaults/w:rPrDefault/w:rPr/w:sz',styles.nsmap)
-        if size is not None and size.get(qn('w:val'),'').isdigit():
-            return int(size.get(qn('w:val')))
-    for source in para.findall(qn('w:r')):
-        size = source.find('w:rPr/w:sz',source.nsmap)
-        if size is not None and size.get(qn('w:val'),'').isdigit():
-            return int(size.get(qn('w:val')))
-    return 24
-
-
-def _fill_line_width(el):
-    body = next(el.iterancestors(qn('w:body')), None)
-    section = body.find(qn('w:sectPr')) if body is not None else None
-    block = el
-    while block.getparent() is not None and block.getparent() is not body:
-        block = block.getparent()
-    if body is not None:
-        for sibling in list(body)[list(body).index(block):]:
-            boundary = sibling.find('w:pPr/w:sectPr', sibling.nsmap)
-            if boundary is not None:
-                section = boundary
-                break
-    width = 9000
-    if section is not None:
-        size, margin = section.find(qn('w:pgSz')), section.find(qn('w:pgMar'))
-        if size is not None and margin is not None:
-            width = int(size.get(qn('w:w'),'11906')) - sum(int(margin.get(qn('w:'+name),'0')) for name in ('left','right'))
-    cell = next(el.iterancestors(qn('w:tc')), None)
-    if cell is not None:
-        size = cell.find('w:tcPr/w:tcW', cell.nsmap)
-        if size is not None and size.get(qn('w:type'),'dxa') == 'dxa':
-            width = min(width, int(size.get(qn('w:w'),'9000'))) - 216
-    indent = el.find('w:pPr/w:ind', el.nsmap)
-    if indent is not None:
-        width -= sum(int(indent.get(qn('w:'+name),'0')) for name in ('left','right'))
-    return max(20, width)
-
-
-def _fill_line_cursor(el, tokens, *, wrap=True):
-    """Shared tab stops and natural-wrap budget in paragraph coordinates."""
-    indent = el.find('w:pPr/w:ind', el.nsmap)
-    left = int(indent.get(qn('w:left'),'0')) if indent is not None else 0
-    first = (int(indent.get(qn('w:firstLine'),'0')) - int(indent.get(qn('w:hanging'),'0'))) if indent is not None else 0
-    tabs = sorted(int(tab.get(qn('w:pos'),'0')) - left for tab in el.findall('w:pPr/w:tabs/w:tab', el.nsmap)
-                  if tab.get(qn('w:val'),'left') != 'clear')
-    def advance(x):
-        return next((stop for stop in tabs if stop > x + 1), (int(x+left)//720 + 1)*720-left)
-    line_edge = _fill_line_width(el)
-    x = float(first)
-    for run, node, _, _, text in tokens:
-        if node.tag == qn('w:tab'):
-            x = advance(x)
-            if wrap and x > line_edge:
-                x = 0.0
-        elif node.tag == qn('w:t'):
-            width = _vis_width(text) * _fill_font_half(run, el) * 5
-            if wrap and x + width > line_edge:
-                x = 0.0
-            x += width
-            if wrap and x > line_edge:
-                x = (x-1) % line_edge + 1
-        else:
-            x = 0.0
-    return x, advance, line_edge
-
-
-def _protect_following_form_label(el, filled):
-    """Keep a fixed field label after a parenthetical suffix on one line."""
-    tokens = list(_blank_tokens(el))
-    following = []
-    passed = False
-    for token in tokens:
-        run,node,_,_,text = token
-        if run is filled:
-            passed = True
-            continue
-        if not passed:
-            continue
-        if node.tag != qn('w:t') or _run_under(run):
-            break
-        following.append(token)
-    if not following:
-        return False
-    text = ''.join(t[4] for t in following)
-    match = re.fullmatch(r'\s*[（(][^（）()\n]*[）)]\s*(?P<label>[^:：\n\t]+[:：])', text)
-    if not match:
-        return False
-    start = following[0][2] + match.start('label')
-    prefix = [(r,n,a,min(b,start),s[:max(0,start-a)]) for r,n,a,b,s in tokens if a < start]
-    x,_,edge = _fill_line_cursor(el,prefix,wrap=False)
-    width = sum(_vis_width(s[max(0,start-a):]) * _fill_font_half(r,el) * 5
-                for r,_,a,b,s in following if b > start)
-    if x + width <= edge:
-        return False
-    run,node,a,_,part = next(t for t in following if t[2] <= start < t[3])
-    cut = start-a
-    # A stamp and the next label may share a single source run. Split only at
-    # their structural boundary, keeping every fixed glyph and its rPr.
-    if cut or any(c.tag != qn('w:rPr') for c in list(run)[:list(run).index(node)]):
-        tail = OxmlElement('w:r')
-        if run.find(qn('w:rPr')) is not None:
-            tail.append(deepcopy(run.find(qn('w:rPr'))))
-        remainder = deepcopy(node);remainder.text = part[cut:]
-        remainder.set('{http://www.w3.org/XML/1998/namespace}space','preserve')
-        tail.append(remainder)
-        for child in list(run)[list(run).index(node)+1:]:
-            tail.append(child)
-        node.text = part[:cut]
-        node.set('{http://www.w3.org/XML/1998/namespace}space','preserve')
-        run.addnext(tail)
-        run = tail
-    separator = OxmlElement('w:r')
-    if run.find(qn('w:rPr')) is not None:
-        separator.append(deepcopy(run.find(qn('w:rPr'))))
-    separator.append(OxmlElement('w:br'))
-    run.addprevious(separator)
-    return True
-
-
-def _fit_filled_run(el, filled):
-    """Use readable type, then remaining line width and natural wrapping."""
-    tokens = list(_blank_tokens(el))
-    index = next((i for i,t in enumerate(tokens) if t[0] is filled), None)
-    if index is None:
-        return
-    root = el.getroottree().getroot()
-    original_sizes = getattr(root,'_original_fill_sizes',None)
-    if original_sizes is None:
-        original_sizes = {};root._original_fill_sizes = original_sizes
-    half = max(2,original_sizes.setdefault(filled,_fill_font_half(filled,el)))
-    lower = max(18,ceil(half*.75))
-    x, advance, line_edge = _fill_line_cursor(el, tokens[:index])
-    suffix = 0.0
-    edge = line_edge
-    for run,node,_,_,text in tokens[index+1:]:
-        if run is filled:
-            continue
-        if node.tag == qn('w:tab'):
-            edge = min(edge, advance(x))
-            break
-        if node.tag != qn('w:t'):
-            break
-        suffix += _vis_width(text) * _fill_font_half(run, el) * 5
-    needed = _vis_width(_run_text(filled)) * half * 5
-    room = max(10, edge - x - suffix - 40)
-    if needed <= 0:
-        return
-    size = max(lower,min(max(half,lower),int(half*room/needed)))
-    if needed*size/half > room:
-        # Recycled underline tabs are padding, not another labelled column.
-        # Remove only this renderer's adjacent carrier; original layout tabs
-        # and their tab-stop definitions stay intact.
-        following = filled.getnext()
-        if (following is not None and getattr(following,'_fill_alignment_carrier',False)
-                and not getattr(following,'_fill_layout_boundary',False)):
-            following.getparent().remove(following)
-            _fit_filled_run(el,filled)
-            return
-        wide_room = max(10,line_edge-x-suffix-40)
-        size = max(lower,min(max(half,lower),int(half*wide_room/needed)))
-        # OOXML has paragraph-level word wrapping, not a per-run wrap flag.
-        # Enable it only for an overflowing value, without inserting text,
-        # line breaks, page breaks or changing the labels' font sizes.
-        if needed*size/half > room:
-            props = el.get_or_add_pPr()
-            wrap = props.find(qn('w:wordWrap'))
-            if wrap is None:
-                wrap = OxmlElement('w:wordWrap');props.append(wrap)
-            wrap.set(qn('w:val'),'1')
-    rpr = filled.get_or_add_rPr()
-    for fit in list(rpr.findall(qn('w:fitText'))):rpr.remove(fit)
-    for name in ('sz','szCs'):
-        node = rpr.find(qn('w:' + name))
-        if node is None:
-            node = OxmlElement('w:' + name)
-            rpr.append(node)
-        node.set(qn('w:val'), str(size))
-    if _protect_following_form_label(el, filled):
-        _fit_filled_run(el, filled)
-
-
-def _signature_flow_field(el):
-    """Recognize signature/contact fields consistently for spacing and flow."""
-    if el.tag != qn('w:p'):
-        return False
-    text = re.sub(r'\s+', '', _el_text(el))
-    labelled = re.match(
-        r'^(?:投标人(?:名称|或联合体牵头人)?|法定代表人(?:或其?委托代理人)?|委托代理人|地址|网址|电话|传真|邮政编码|邮编|电子邮箱|邮箱|日期|身份证号码)'
-        r'(?:[（(](?:盖单位(?:公)?章|盖章|签字(?:或盖章)?)[）)])?[:：]', text)
-    dated = re.fullmatch(r'(?:日期[:：]?)?\d{4}年\d{1,2}月\d{1,2}日', text)
-    return bool(dated or (labelled and '。' not in text))
-
-
-def _relax_signature_flow(el, doc=None):
-    """A signature/contact line may flow naturally; never glue the whole block."""
-    if not _signature_flow_field(el):
-        return
-    props = el.find(qn('w:pPr'))
-    direct = props is not None and any(props.find(qn('w:'+name)) is not None for name in ('keepLines','keepNext'))
-    inherited = False
-    if doc is not None:
-        from docx.text.paragraph import Paragraph
-        style = Paragraph(el,doc._body).style
-        while style is not None:
-            inherited |= bool(style.paragraph_format.keep_together or style.paragraph_format.keep_with_next)
-            style = style.base_style
-    if not direct and not inherited:return
-    props = el.get_or_add_pPr()
-    following = el.getnext()
-    suffix = (following is not None and following.tag == qn('w:p')
-              and re.fullmatch(r'[（(](?:盖单位(?:公)?章|签字(?:或盖章)?)[）)]', re.sub(r'\s+','',_el_text(following))))
-    for name, flag in [('keepLines',False),('keepNext',bool(suffix))]:
-        node = props.find(qn('w:' + name))
-        if node is None:
-            node = OxmlElement('w:' + name)
-            props.append(node)
-        node.set(qn('w:val'),'1' if flag else '0')
-    if suffix:
-        for name in ('keepLines','keepNext'):
-            node = following.get_or_add_pPr().find(qn('w:' + name))
-            if node is None:
-                node = OxmlElement('w:' + name)
-                following.get_or_add_pPr().append(node)
-            node.set(qn('w:val'),'0')
 
 
 def _compact_signature_flow(doc):
@@ -4365,45 +3443,6 @@ def _replace_span_at(el, start: int, end: int, value: str) -> None:
             node.text = left + right
 
 
-def _replace_span(el, hint: str, value: str) -> None:
-    """提示语可能拆在相邻的几个 w:t 里，按整段位置删或替换。"""
-    nodes = [t for t in el.iter(qn("w:t")) if t.text]
-    blob = "".join(t.text or "" for t in nodes)
-    at = blob.find(hint)
-    if at < 0:
-        return
-    end = at + len(hint)
-    walked = 0
-    first = True
-    for node in nodes:
-        n = len(node.text or "")
-        a, b = walked, walked + n
-        walked = b
-        if b <= at or a >= end:
-            continue
-        left = (node.text or "")[: max(0, at - a)]
-        right = (node.text or "")[max(0, end - a) :]
-        if first:
-            node.text = left + value + right
-            first = False
-        else:
-            node.text = left + right
-
-
-def _run_text(run) -> str:
-    return "".join(t.text or "" for t in run.findall(qn("w:t")))
-
-
-def _run_under(run) -> bool:
-    rpr = run.find(qn("w:rPr"))
-    if rpr is None:
-        return False
-    underline = rpr.find(qn("w:u"))
-    if underline is None:
-        return False
-    return (underline.get(qn("w:val")) or "single") not in {"none", "0", "false"}
-
-
 def _seat_run(run, text: str) -> None:
     """Write from the blank's left edge, without implicit indentation."""
     for tab in list(run.findall(qn("w:tab"))):
@@ -4424,30 +3463,6 @@ def _drop_blank_tab(run) -> None:
                 parent.remove(nxt)
             return
         nxt = follow
-
-
-def _set_run_text(run, text: str) -> None:
-    nodes = list(run.findall(qn("w:t")))
-    if not nodes:
-        node = OxmlElement("w:t")
-        run.append(node)
-        nodes = [node]
-    nodes[0].text = text
-    if text[:1].isspace() or text[-1:].isspace():
-        nodes[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-    for extra in nodes[1:]:
-        extra.text = ""
-
-
-def _valid_days_text(brief) -> str:
-    days = getattr(brief, "bidValidityDays", None)
-    try:
-        n = int(days)
-    except (TypeError, ValueError):
-        return ""
-    if n <= 0:
-        return ""
-    return f"自投标截止之日起{n}日历天"
 
 
 def _blank_value(label: str, brief) -> str:
@@ -4491,82 +3506,6 @@ def _blank_value(label: str, brief) -> str:
         if text:
             return text
     return ""
-
-
-def _fill_para_blanks(el, brief) -> None:
-    _inline_blank_records(el, brief)
-
-
-def _inline_label_field(label, *, actor=''):
-    """Resolve only the local label; aliases are data in the shared field map."""
-    label = re.sub(r'\s+', '', label or '').rstrip('：:')
-    label = re.sub(_STAMP, '', label)
-    if actor and label in _CONTACT_LABELS:
-        # BidBrief has no role-specific phone fields. A company phone must not
-        # leak into a legal, agent, project-manager, or unknown-person row.
-        return ''
-    if actor and label in _PERSON_GENERIC_FIELDS:
-        return _PERSON_SCOPED_FIELDS.get(actor, {}).get(_PERSON_GENERIC_FIELDS[label], '')
-    exact = _LABEL_ATTRS.get(label, '')
-    if exact:
-        return exact
-    # These complete amount labels can follow prose in a letter sentence.
-    for field, aliases in _EMBEDDED_LABEL_FIELDS.items():
-        if any(label.endswith(alias) for alias in aliases):
-            return field
-    return ''
-
-
-def _declared_person_actor(label):
-    label = re.sub(_STAMP, '', re.sub(r'\s+', '', label or '')).rstrip('：:')
-    if label in _PERSON_GENERIC_FIELDS:
-        return ''
-    if label in _UNASSIGNED_PERSON_LABELS or any(
-            marker in label for marker in _UNASSIGNED_PERSON_LABELS):
-        return 'unknown'
-    if '或' in label and '法定代表人' in label and any(word in label for word in ('代理人', '授权代表')):
-        return 'unknown'
-    field = _LABEL_ATTRS.get(label, '')
-    if field.startswith('legalPerson'):
-        return 'legal'
-    if field.startswith('agent'):
-        return 'agent'
-    if field.startswith('pm'):
-        return 'pm'
-    if label.endswith(('负责人', '联系人')):
-        return 'unknown'
-    return ''
-
-
-def _person_actor_before(el, prefix):
-    """Follow explicit labels inside the row or contiguous information/signing block."""
-    def declared(text):
-        found = {match.end(): actor for match in _LABEL_PATTERN.finditer(text)
-                 if (actor := _declared_person_actor(match['label']))}
-        for match in re.finditer(r'(?P<label>[^:：\n，,。；;]+)[:：]', text):
-            if match.end() not in found and (actor := _declared_person_actor(match['label'])):
-                found[match.end()] = actor
-        return found[max(found)] if found else _declared_person_actor(text)
-    if actor := declared(prefix):
-        return actor
-    cell = next(el.iterancestors(qn('w:tc')), None)
-    if cell is not None:
-        for prior in cell.itersiblings(preceding=True):
-            if prior.tag == qn('w:tc') and (actor := declared(_cell_plain(prior))):
-                return actor
-    from docx.text.paragraph import Paragraph
-    from api.services.tenders.document import _paragraph_role
-    for prior in el.itersiblings(preceding=True):
-        if prior.tag != qn('w:p') or next(prior.iter(qn('w:sectPr')), None) is not None:
-            break
-        text = _blank_text(prior).strip()
-        if actor := declared(text):
-            return actor
-        if not text or re.fullmatch(_STAMP, text):
-            continue
-        if _paragraph_role(Paragraph(prior, None))[0] not in {'information', 'signing'}:
-            break
-    return ''
 
 
 def reconcile_person_field_values(doc, brief):
@@ -4685,96 +3624,6 @@ def reconcile_person_field_values(doc, brief):
     return records
 
 
-def _inline_field_value(field, brief, *, unit=''):
-    value = getattr(brief, field, None)
-    if value is None or value == '' or (value == 0 and field not in {
-            'safetyFeeYuan', 'provisionalYuan', 'primeCostYuan', 'bidBondYuan'}):
-        return ''
-    if field == 'bidDate':
-        return _date_value(brief)
-    if field == 'bidValidityDays' and not unit:
-        return _valid_days_text(brief)
-    if field == 'deliveryDays' and not unit:
-        return f'{value}日历天'
-    if field.endswith('Yuan'):
-        from decimal import Decimal
-        number = Decimal(str(value)) / (Decimal('10000') if unit == '万元' else 1)
-        return format(number, 'f').rstrip('0').rstrip('.') if '.' in format(number, 'f') else format(number, 'f')
-    return str(value).strip()
-
-
-def _following_inline_unit(el, tail):
-    """A copied line may carry its fixed unit across a run or paragraph break."""
-    pattern = r'(?:万元|元整|日历天|天|日|年|元|[%％])'
-    if _LABEL_PATTERN.match(tail.lstrip()):
-        return ''
-    if unit := re.match(pattern, tail.lstrip()):
-        return unit[0]
-    if tail.strip() or next(el.iter(qn('w:sectPr')), None) is not None:
-        return ''
-    for node in el.itersiblings():
-        if node.tag != qn('w:p') or node.xpath('.//w:sectPr | .//w:drawing | .//w:br[@w:type="page"]'):
-            break
-        text = _blank_text(node).lstrip()
-        if text:
-            if _LABEL_PATTERN.match(text):
-                return ''
-            unit = re.match(pattern, text)
-            return unit[0] if unit else ''
-    return ''
-
-
-def _inline_blank_records(el, brief, *, dry_run=False):
-    """Label/colon/slot/boundary recognition, independent of volume and slot order."""
-    blob = _blank_text(el)
-    tokens = list(_blank_tokens(el))
-    records = []
-    for match in reversed(_blank_ranges(el)):
-        # A previous value or an unknown label is a barrier, never a fallback.
-        prefix = re.split(r'[\n，,。；;！？!?]', blob[:match.start()])[-1].rstrip(' \t\u3000')
-        labels = list(_LABEL_PATTERN.finditer(prefix))
-        labelled = labels[-1] if labels and labels[-1].end() == len(prefix) else None
-        if labelled is None:
-            labelled = re.search(r'(?P<label>[^:：\n，,。；;]+)[:：]$', prefix)
-        label = labelled['label'] if labelled else prefix
-        field = _inline_label_field(label, actor=_person_actor_before(el, blob[:match.start()]))
-        if not field:
-            continue
-        tail = blob[match.end():]
-        unit = re.match(r'(?:万元|元整|日历天|天|日|年|元|[%％])', tail)
-        boundary = (not tail or unit is not None or re.match(r'[，,。；;：:（(）)！？!?]', tail)
-                    or re.match(r'[^:：\s\n，,。；;]+[:：]', tail))
-        under = any(_run_under(r) for r, _, a, b, _ in tokens
-                    if a < match.end() and b > match.start())
-        if not under and not re.search(r'[_＿]', match.group()) and not boundary:
-            continue
-        if not (under or re.search(r'[_＿\t]', match.group()) or (labelled and boundary)):
-            continue
-        value = _inline_field_value(field, brief, unit=_following_inline_unit(el, tail))
-        if field == 'companyEstablished' and value and unit and unit[0] == '年':
-            date = re.fullmatch(r'(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})日?', value)
-            rest = re.match(r'年(?P<month>[ _＿\u3000\t]+)月(?P<day>[ _＿\u3000\t]+)日', tail)
-            if not date or not rest:
-                continue
-            positions = [(match.start(), match.end(), date[1]),
-                         (match.end() + rest.start('month'), match.end() + rest.end('month'), date[2]),
-                         (match.end() + rest.start('day'), match.end() + rest.end('day'), date[3])]
-            if not dry_run:
-                for start, end, component in reversed(positions):
-                    _write_blank_span(el, start, end, component)
-            records.append({'field': field, 'label': label.strip(), 'value': value,
-                            'filled': len(positions), 'start': match.start(), 'end': match.end() + rest.end()})
-            continue
-        record = {'field': field, 'label': label.strip(), 'value': value,
-                  'filled': int(bool(value)), 'start': match.start(), 'end': match.end()}
-        if not value:
-            record['missing'] = 1
-        if value and not dry_run:
-            _write_blank_span(el, match.start(), match.end(), value)
-        records.append(record)
-    return list(reversed(records))
-
-
 def _fill_bid_bond_paragraph(el, brief) -> None:
     """Fill the two labeled bond amount slots in copied letter paragraphs."""
     amount = getattr(brief, "bidBondYuan", None)
@@ -4798,134 +3647,6 @@ def _fill_bid_bond_paragraph(el, brief) -> None:
         _write_blank_span(el, underlined[1].start(), underlined[1].end(), lower)
     if underlined:
         _write_blank_span(el, underlined[0].start(), underlined[0].end(), upper)
-
-
-def _blank_ranges(el):
-    """Separate underline fields at plain layout tabs and paragraph breaks."""
-    tokens = list(_blank_tokens(el))
-    original = ''.join(t[4] for t in tokens)
-    blob = ''.join('\n' if _layout_tab(token,original) else token[4] for token in tokens)
-    return list(re.finditer(r'[ _＿\u3000\t]+', blob))
-
-
-
-_LABEL_FIELDS = {
-    "lotName": ("分标名称", "分标名", "标段名称"),
-    "lotNo": ("分标编号", "分标号", "标段编号", "标段号"),
-    "packageName": ("包名称", "包名"),
-    "packageNo": ("包号", "包编号"),
-    "deliveryDays": ("工期", "投标工期", "交货期", "交货期限", "交货时间", "计划工期"),
-    "quality": ("质量", "投标质量", "质量标准", "质量要求"),
-    "bidValidityDays": ("投标有效期", "有效期"),
-    "bidContent": ("投标范围",),
-    "tenderer": ("招标人", "招标人名称", "采购人", "采购人名称", "发包人名称", "致"),
-    "bidPriceYuan": ("投标报价", "投标总报价", "投标总价", "报价", "投标价格"),
-    "safetyFeeYuan": ("安全生产措施费", "安全文明施工费"),
-    "provisionalYuan": ("暂列金额",),
-    "primeCostYuan": ("专业工程暂估价",),
-    "bidBondYuan": ("投标保证金",),
-    "bidderEmail": ("邮箱", "电子邮箱", "电子邮件"),
-    "defectPeriod": ("缺陷责任期",),
-    "bidderName": ("投标人", "投标人名称", "投标人全称", "供应商", "供应商名称", "供应商全称",
-                   "单位名称", "单位全称", "企业名称", "响应人", "响应人名称", "响应人全称",
-                   "投标人或联合体牵头人"),
-    "legalPersonName": ("法定代表人", "法定代表人姓名", "姓名"),
-    "agentName": ("委托代理人", "授权代表", "授权委托人", "被授权人", "代理人", "委托代理人姓名", "授权代表姓名", "授权委托人姓名", "被授权人姓名", "代理人姓名"),
-    "agentIdNo": ("委托代理人身份证号", "委托代理人身份证号码", "代理人身份证号", "代理人身份证号码", "被授权人身份证号", "被授权人身份证号码"),
-    "pmName": ("项目经理", "项目经理姓名", "工程总承包项目经理", "拟派项目经理", "拟派工程总承包项目经理"),
-    "projectName": ("项目名称",),
-    "tenderNo": ("招标编号", "项目编号"),
-    "bidderNature": ("单位性质", "企业类型", "公司类型"),
-    "bidderAddress": ("地址", "住所", "注册地址", "通讯地址", "投标人地址"),
-    "bidderPhone": ("电话", "联系电话", "项目联系人电话", "固定电话", "联系方式"),
-    "bidderFax": ("传真",),
-    "bidderWebsite": ("网址", "网站"),
-    "bidderPostcode": ("邮政编码", "邮编"),
-    "companyEstablished": ("成立时间", "成立日期"),
-    "companyBusinessTerm": ("经营期限", "营业期限"),
-    "companyRegisteredCapital": ("注册资本",),
-    "legalPersonGender": ("性别",),
-    "legalPersonAge": ("年龄",),
-    "legalPersonTitle": ("职务",),
-    "legalPersonIdNo": ("身份证号", "身份证号码", "法定代表人身份证号码"),
-    "bidDate": ("日期", "签订日期", "签署日期", "投标日期", "投标时间"),
-}
-_EMBEDDED_LABEL_FIELDS = {'bidPriceYuan': ('投标总报价', '投标总价')}
-_LABEL_ATTRS = {label: field for field, labels in _LABEL_FIELDS.items() for label in labels}
-_LABEL_ATTRS["法定代表人或委托代理人"] = "agentName"
-# Kept as a compatibility alias for callers that inspected the old table map.
-_CELL_LABELS = _LABEL_ATTRS
-_CONTACT_LABELS = {"电话", "联系电话", "项目联系人电话", "固定电话", "联系方式"}
-_PERSON_GENERIC_FIELDS = {'姓名': 'name', '性别': 'gender', '年龄': 'age', '职务': 'title',
-                          '身份证号': 'id', '身份证号码': 'id'}
-_UNASSIGNED_PERSON_LABELS = {"技术负责人", "技术职称", "职称", "技术人员", "项目负责人"}
-_PERSON_SCOPED_FIELDS = {
-    'legal': {'name': 'legalPersonName', 'gender': 'legalPersonGender', 'age': 'legalPersonAge',
-              'title': 'legalPersonTitle', 'id': 'legalPersonIdNo'},
-    'agent': {'name': 'agentName', 'id': 'agentIdNo'}, 'pm': {'name': 'pmName'},
-}
-_SEAL_WORDS = r'加盖公章|盖单位公章|盖单位章|盖章|电子签章|签字|签名|签章|公章'
-_STAMP = r'[（(]\s*(?:' + _SEAL_WORDS + r')(?:\s*(?:或|并|及|和|、)\s*(?:' + _SEAL_WORDS + r'))*\s*[)）]'
-_LABEL_PATTERN = re.compile(
-    r"(?<![^\s_＿;；:：日，,。])(?P<label>" + "|".join(
-        r"[^\S\r\n]*".join(map(re.escape, label))
-        for label in sorted(_LABEL_ATTRS, key=len, reverse=True)
-    ) + r")\s*(?:" + _STAMP + r")?\s*[:：]"
-)
-
-
-def _fill_label_gap(el, brief, *, notes=None, line=None, records=None) -> None:
-    text = _blank_text(el)
-    slots = list(_LABEL_PATTERN.finditer(text))
-    for index in range(len(slots) - 1, -1, -1):
-        slot = slots[index]
-        end = slots[index + 1].start() if index + 1 < len(slots) else len(text)
-        tail = text[slot.end():end]
-        blank = re.fullmatch(r"(?P<gap>[\s_＿]*)(?:" + _STAMP + r")?[\s_＿]*", tail)
-        label = re.sub(r"\s+", "", slot["label"])
-        field = _inline_label_field(label, actor=_person_actor_before(el, text[:slot.start()]))
-        if not field:
-            continue
-        if not blank:
-            continue
-        value = _inline_field_value(field, brief, unit=_following_inline_unit(el, text[slot.end():]))
-        source = field
-        if label == "法定代表人或委托代理人" and not value:
-            source = "legalPersonName"
-            value = str(getattr(brief, source, "") or "").strip()
-        if not value:
-            if records is not None:
-                records.append({'field': field, 'label': label, 'value': '', 'filled': 0, 'missing': 1,
-                                'location': 'label_gap', 'paragraph': el.getroottree().getpath(el)})
-            if notes is not None and (
-                field.startswith("company")
-                or label in {"单位性质", "地址", "传真", "网址", "邮编", "经营期限", "职务", "身份证号"}
-            ):
-                warning = f"{label} 无依据，已留空"
-                if warning not in notes:
-                    notes.append(warning)
-            continue
-        sources = getattr(brief, "companyFieldSources", {})
-        if label in {"住所", "注册地址"} and sources.get(source, "").startswith("id:"):
-            continue
-        gap = blank["gap"]
-        if not re.search(r"[_＿]", gap):
-            # Insert at the colon in its existing run, retaining whitespace,
-            # layout tabs and the stamp instruction exactly as stored.
-            token = next((token for token in _blank_tokens(el)
-                          if token[2] <= slot.end() - 1 < token[3]), None)
-            if token is None or token[1].tag != qn("w:t"):
-                continue
-            _, node, start, _, current = token
-            offset = slot.end() - start
-            node.text = current[:offset] + value + current[offset:]
-        else:
-            _write_blank_span(el, slot.end(), slot.end() + blank.end("gap"), value)
-        if records is not None:
-            records.append({'field': field, 'label': label, 'value': value, 'filled': 1,
-                            'location': 'label_gap', 'paragraph': el.getroottree().getpath(el)})
-        logger.info("标签填充 行=%s 标签=%s 值=%s 来源=%s", line, label, value,
-                    sources.get(source, f"brief.{source}"))
 
 
 _FEE_ATTRS = (
@@ -4955,7 +3676,6 @@ def _row_amount(blob: str, brief):
         price = getattr(brief, "bidPriceYuan", 0) or 0
         return price if price > 0 else None
     return None
-
 
 
 def _fill_after_mark(cells, plains: list[str], mark: str, value: str) -> None:

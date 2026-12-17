@@ -22,8 +22,8 @@ def main() -> None:
 
 
 async def _async_main() -> None:
-    from datetime import datetime
     import signal
+    from datetime import datetime
 
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.triggers.cron import CronTrigger
@@ -37,7 +37,7 @@ async def _async_main() -> None:
     from workers.ttl_flush import scan_and_flush_expiring_sessions
 
     settings = get_settings()
-    setup_logging("DEBUG" if settings.debug else "INFO")
+    setup_logging(settings.effective_log_level)
     logger = get_logger(__name__)
 
     consumer = ChatStreamConsumer()

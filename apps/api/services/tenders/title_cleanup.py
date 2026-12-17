@@ -11,6 +11,8 @@ from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 from docx.text.run import Run
 
+from api.services.tenders.schema import OutlineItem
+
 _TAIL = '；;。.,，、：:）)]】'
 _TRAILING = re.compile('[' + re.escape(_TAIL) + r'\s]+$')
 _SECTION = re.compile(r'^\s*(?:[（(][0-9一二三四五六七八九十百零〇]+[）)]|\d+[.．](?!\d))')
@@ -113,7 +115,7 @@ def _line_spacing(paragraph):
 
 
 def typeset_body(document, fmt) -> dict:
-    from api.services.tenders.technical_toc import _regions
+    from api.services.tenders.directory_guard import toc_regions as _regions
 
     excluded = {node for region in _regions(document) for host in region for node in host.iter()}
     report = {'indented': 0, 'split': 0, 'skipped': 0}
@@ -156,3 +158,26 @@ def typeset_body(document, fmt) -> dict:
         report['indented'] += len(fragments)
         report['split'] += len(fragments) - 1
     return report
+
+
+def toc_source_title(item: OutlineItem) -> str:
+    if item.tocEligible is False:
+        return ""
+    return display_title(item)
+
+
+def display_title(item: OutlineItem) -> str:
+    title = (item.title or "").strip()
+    raw = (getattr(item, "rawTitle", "") or "").strip()
+    if not title:
+        return strip_title_tail(raw)
+    prefix = re.compile(
+        r"^\s*(?:第[一二三四五六七八九十百零〇0-9]+[章节部分]|"
+        r"[一二三四五六七八九十百零〇0-9]+[、.．]|"
+        r"[（(][一二三四五六七八九十百零〇0-9]+[）)]|"
+        r"\d+(?:[.．]\d+)+)"
+    )
+    # 显示标题已有编号时优先使用，仅在缺编号时借用原文的短标题。
+    if raw and len(raw) <= 60 and not prefix.match(title) and prefix.match(raw):
+        return strip_title_tail(raw)
+    return strip_title_tail(title)

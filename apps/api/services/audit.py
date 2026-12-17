@@ -3,35 +3,28 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import CursorResult, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
 from common.config import get_settings
 from common.logging import get_logger
 from db.models.audit import LoginLog, OperationLog
-from db.session import AsyncSessionLocal
+from db.session import transaction_scope
 
 logger = get_logger(__name__)
 
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-# 前缀长的放前面，避免误匹配
-_PREFIX_MODULE: tuple[tuple[str, str], ...] = (
-    ("/api/v1/quotes", "quotes"),
-    ("/api/v1/tenders", "tenders"),
-    ("/api/v1/mcp-servers", "mcp"),
-    ("/api/v1/workflows", "workflows"),
-    ("/api/v1/knowledge", "knowledge"),
-    ("/api/v1/prompts", "prompts"),
-    ("/api/v1/agents", "agents"),
-    ("/api/v1/models", "models"),
-    ("/api/v1/users", "users"),
-    ("/api/v1/roles", "roles"),
-)
+# 只匹配 API 前缀后的完整路径段，避免 users 与 users-extra 等名称互相命中。
+_MODULES = {
+    "quotes", "tenders", "mcp-servers", "workflows", "knowledge",
+    "prompts", "agents", "models", "users", "roles",
+}
 
 _SKIP_RESOURCE_TOKENS = frozenset(
     {
@@ -76,9 +69,9 @@ def retention_days() -> int:
 
 
 def retention_cutoff(now: datetime | None = None) -> datetime:
-    ts = now or datetime.now(timezone.utc)
+    ts = now or datetime.now(UTC)
     if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
+        ts = ts.replace(tzinfo=UTC)
     return ts - timedelta(days=retention_days())
 
 
@@ -98,20 +91,22 @@ def user_agent(request: Request) -> str:
     return (request.headers.get("user-agent") or "")[:512]
 
 
-def match_write_target(method: str, path: str) -> tuple[str, str, str | None] | None:
+def match_write_target(
+    method: str, path: str, *, api_prefix: str = "/api/v1"
+) -> tuple[str, str, str | None] | None:
     """若该请求应记操作日志，返回 (module, action, resource_id)。"""
     method_u = (method or "").upper()
     if method_u not in WRITE_METHODS:
         return None
     raw = (path or "").split("?", 1)[0]
-    if raw != "/" and raw.endswith("/"):
-        raw = raw.rstrip("/")
-    for prefix, module in _PREFIX_MODULE:
-        if raw == prefix or raw.startswith(prefix + "/"):
-            rest = raw[len(prefix) :].lstrip("/")
-            parts = [p for p in rest.split("/") if p]
-            return module, _action_from(method_u, parts), _resource_id(parts)
-    return None
+    if not raw.startswith(api_prefix + "/"):
+        return None
+    segment, _, rest = raw[len(api_prefix) + 1 :].partition("/")
+    if segment not in _MODULES:
+        return None
+    module = "mcp" if segment == "mcp-servers" else segment
+    parts = [p for p in rest.split("/") if p]
+    return module, _action_from(method_u, parts), _resource_id(parts)
 
 
 def _action_from(method: str, parts: list[str]) -> str:
@@ -134,7 +129,7 @@ def _ts_ms(dt: datetime | None) -> int:
     if dt is None:
         return 0
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return int(dt.timestamp() * 1000)
 
 
@@ -155,7 +150,7 @@ def error_msg_from_body(body: bytes | None, status_code: int) -> str | None:
 
 
 async def purge_expired_logs(db: AsyncSession | None = None) -> dict[str, int]:
-    """删除早于保留窗口的操作/登录日志。"""
+    """两张表一起清理。传入会话时由调用方决定提交或回滚。"""
     cutoff = retention_cutoff()
 
     async def _run(session: AsyncSession) -> dict[str, int]:
@@ -163,15 +158,14 @@ async def purge_expired_logs(db: AsyncSession | None = None) -> dict[str, int]:
             delete(OperationLog).where(OperationLog.created_at < cutoff)
         )
         lg = await session.execute(delete(LoginLog).where(LoginLog.created_at < cutoff))
-        await session.commit()
         return {
-            "operations": int(op.rowcount or 0),
-            "logins": int(lg.rowcount or 0),
+            "operations": max(0, op.rowcount) if isinstance(op, CursorResult) else 0,
+            "logins": max(0, lg.rowcount) if isinstance(lg, CursorResult) else 0,
         }
 
     if db is not None:
         return await _run(db)
-    async with AsyncSessionLocal() as session:
+    async with transaction_scope() as session:
         return await _run(session)
 
 
@@ -186,7 +180,7 @@ async def record_login(
 ) -> None:
     name = (username or "").strip()[:64] or "-"
     try:
-        async with AsyncSessionLocal() as db:
+        async with transaction_scope() as db:
             db.add(
                 LoginLog(
                     username=name,
@@ -197,7 +191,6 @@ async def record_login(
                     user_agent=(user_agent_str or "")[:512],
                 )
             )
-            await db.commit()
     except Exception:  # noqa: BLE001
         logger.exception("record login log failed username=%s success=%s", name, success)
         return
@@ -221,7 +214,7 @@ async def record_operation(
     duration_ms: int = 0,
 ) -> None:
     try:
-        async with AsyncSessionLocal() as db:
+        async with transaction_scope() as db:
             db.add(
                 OperationLog(
                     module=(module or "")[:32],
@@ -241,14 +234,24 @@ async def record_operation(
                     duration_ms=max(0, int(duration_ms or 0)),
                 )
             )
-            await db.commit()
     except Exception:  # noqa: BLE001
         logger.exception("record operation log failed path=%s", path)
         return
     await _purge_quietly()
 
 
+_next_purge = 0.0
+_PURGE_INTERVAL_SECONDS = 60
+
+
 async def _purge_quietly() -> None:
+    """写入后的兜底清理每进程每分钟最多一次。启动清理和 Worker 定时清理不受限制。"""
+    global _next_purge
+    now = time.monotonic()
+    if now < _next_purge:
+        return
+    # 第一次 await 前预约下一次清理，避免并发请求各自再开一个删除事务。
+    _next_purge = now + _PURGE_INTERVAL_SECONDS
     try:
         await purge_expired_logs()
     except Exception:  # noqa: BLE001

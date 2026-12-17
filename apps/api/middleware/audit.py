@@ -24,8 +24,9 @@ def _is_sse_path(method: str, path: str) -> bool:
 
 
 class OperationLogMiddleware:
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, api_prefix: str = "/api/v1") -> None:
         self.app = app
+        self.api_prefix = api_prefix
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -43,7 +44,7 @@ class OperationLogMiddleware:
             await self.app(scope, receive, send)
             return
 
-        target = audit_svc.match_write_target(method, path)
+        target = audit_svc.match_write_target(method, path, api_prefix=self.api_prefix)
         if target is None:
             await self.app(scope, receive, send)
             return

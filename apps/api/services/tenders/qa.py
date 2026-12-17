@@ -15,10 +15,15 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.services.layouts.parse import extract_json_object
-from api.services.tenders.assets import load_invitation_text, tenders_output_dir
+from api.services.tenders.assets import (
+    load_invitation_text,
+    resolve_output_file,
+    tenders_output_dir,
+)
 from api.services.tenders.categories import HIGH_DISQUALIFY_KEYS, is_tech_chapter_kind, tech_plan_text
 from api.services.tenders.classifier import _PAGE_RE
 from api.services.tenders.outline import bid_is_works
+from api.services.tenders.qa_text import compact_text
 from api.services.tenders.schema import BidBrief, OutlineItem
 from common.errors import AppError, ErrorCode
 from common.times import to_epoch_ms
@@ -26,7 +31,6 @@ from common.times import to_epoch_ms
 logger = logging.getLogger("api.tenders.qa")
 
 _RECORD_ID_RE = re.compile(r"^[a-f0-9]{8,32}$", re.I)
-_COMPACT = re.compile(r"[\s/（）()【】\[\]:：·,，。、\-—_“”\"']+")
 _BID_TEXT_MAX = 80_000
 _LLM_INVITE_CHARS = 12_000
 _LLM_BID_CHARS = 12_000
@@ -248,10 +252,6 @@ def save_scoring_generation_quality(
         row["scoringGeneration"] = generation
     bundle[vol] = row
     path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
-
-
-def compact_text(text: str) -> str:
-    return _COMPACT.sub("", text or "").lower()
 
 
 def clip_text(text: str, limit: int) -> str:
@@ -1229,8 +1229,6 @@ async def inspect_bid(
     upload_name: str | None = None,
     volume: str | None = None,
 ) -> dict[str, Any]:
-    from api.services.tenders.generate import resolve_output_file
-
     src = source if source in {_SOURCE_GENERATED, _SOURCE_UPLOAD} else _SOURCE_GENERATED
     vol = normalize_qa_volume(volume)
     if bid_path is not None:

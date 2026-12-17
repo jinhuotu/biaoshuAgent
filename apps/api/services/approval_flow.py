@@ -8,6 +8,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.services.permissions import user_is_superuser, user_role_codes
 from common.errors import AppError, ErrorCode
 from common.times import to_epoch_ms
 from db.models.approval_flow import ApprovalFlow
@@ -162,17 +163,9 @@ def next_step_on_pass(
     return "pending", str(chain[idx + 1]["key"])
 
 
-def user_role_codes(user: User) -> set[str]:
-    codes: set[str] = set()
-    for role in user.roles or []:
-        code = str(getattr(role, "code", "") or "")
-        if code:
-            codes.add(code)
-    return codes
-
-
 def user_can_act_on_step(user: User, step: dict[str, Any] | None) -> bool:
-    if getattr(user, "is_superuser", False):
+    # 普通管理员与其他用户一样，需要持有审批步骤绑定的角色。
+    if user_is_superuser(user):
         return True
     if not step or step.get("kind") != KIND_REVIEW:
         return False

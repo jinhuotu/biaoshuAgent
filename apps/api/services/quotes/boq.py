@@ -1,17 +1,16 @@
-"""工程量 Excel 解析 → 报价行（复用 tenders 表头角色）。"""
+"""将工程量清单转换为报价行。"""
 
 from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-
 from uuid import uuid4
 
+from api.services.document_rules.quote_sheet import parse_quote_path
 from api.services.quotes.assemble import empty_line, number_lines
 from api.services.quotes.catalog import money
 from api.services.quotes.library import quotes_output_dir
-from api.services.tenders.quote import parse_quote_path
 from common.errors import AppError, ErrorCode
 
 

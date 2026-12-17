@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from api.services.tenders.section_index import material_output_coverage as material_output_coverage
 from api.services.tenders.schema import BidBrief, BidRequirement, PerformanceRequirement
 
 _PREFIX = re.compile(
@@ -348,7 +349,7 @@ def veto_volume(text: str, chapter: str = "", *, target_kind: str = "", slot_key
     """优先级：传入的 tech_plan/tech_chapter/tech_dev，再商务 kind，再推断 kind，
     再槽位，再句子（资格词压过质量/安全/进度；两边都有则不在句子层拍板），再章节，最后商务。
     """
-    from api.services.tenders.categories import slot_volume
+    from api.services.tenders.volume_rules import slot_volume
     from api.services.tenders.match import _kind_hits
 
     given = (target_kind or "").strip()
@@ -666,48 +667,6 @@ def bind_requirements(
             )
         )
     return out
-
-
-def material_output_coverage(doc, demand_owners):
-    """Count actual rendered outcomes, never catalog availability as output."""
-    import hashlib
-    from docx.oxml.ns import qn
-    from collections import Counter
-    names=Counter(mark.get(qn('w:name'),'') for mark in doc.element.body.iter(qn('w:bookmarkStart')))
-    from api.services.tenders.section_materials import sections,_heading_text,_key
-    from api.services.tenders.pdf_format import toc_block_ids
-    physical=Counter()
-    planned=next((p for p in demand_owners.values() if isinstance(p,dict)),None)
-    if planned is not None:
-        heads=planned['section_heads']
-        chapter=''
-        for block in doc.element.body:
-            if block in heads:
-                chapter=_key(heads[block])
-            for mark in block.iter(qn('w:bookmarkStart')):
-                physical[(mark.get(qn('w:name'),''),chapter)]+=1
-    else:
-        for head,body,_ in sections(doc,set(toc_block_ids(doc))):
-            for block in body:
-                for mark in block.iter(qn('w:bookmarkStart')):
-                    physical[(mark.get(qn('w:name'),''),_key(_heading_text(head)))]+=1
-    rows=[]
-    for key,chapter in demand_owners.items():
-        chapter=chapter['chapter'] if isinstance(chapter,dict) else chapter
-        prefix='result_'+hashlib.sha256(key.encode()).hexdigest()[:20]
-        output_names=[prefix+'_img',prefix+'_box']
-        count=sum(physical[(name,_key(chapter))] for name in output_names)
-        occurrences=sum(names[name] for name in output_names)
-        rows.append({'key':key,'chapter':chapter,'count':count,'occurrences':occurrences,
-                     'img':names[prefix+'_img'],'box':names[prefix+'_box'],
-                     'wrong_chapter':occurrences-count})
-    chapters={}
-    for row in rows:
-        chapter=chapters.setdefault(row['chapter'],{'expected':0,'outputs':0})
-        chapter['expected']+=1;chapter['outputs']+=row['count']
-    return {'expected':len(rows),'outputs':sum(row['count'] for row in rows),
-            'unmet':sum(row['count']==0 for row in rows),'duplicates':sum(row['occurrences']>1 for row in rows),
-            'wrong_chapter':sum(row['wrong_chapter'] for row in rows),'chapters':chapters,'rows':rows}
 
 
 def evidence_coverage(

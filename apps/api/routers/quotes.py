@@ -11,8 +11,9 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse
 
-from api.deps import CurrentUser, DbSession, user_is_admin
-from api.services.menus import can_access_menu
+from api.deps import CurrentUser, DbSession
+from api.services.menu_policy import can_access_menu
+from api.services.quotes.access import can_see_cost, redact_lines, redact_summary
 from api.services.quotes.assemble import (
     apply_catalog,
     catalog_from_docs,
@@ -21,7 +22,6 @@ from api.services.quotes.assemble import (
     recognize_from_bom,
     _dump_line,
 )
-from api.services.quotes.boq import lines_from_boq_bytes
 from api.services.quotes.catalog import list_catalog_hits
 from api.services.quotes.contract import PURPOSE_LABEL, activate_pack, default_rates_dict, normalize_purpose
 from api.services.quotes.costing import activate_model, apply_costing
@@ -33,7 +33,6 @@ from api.services.quotes.packs import list_packs
 from api.services.quotes.packs import load_pack
 from api.services.quotes.quality import enforce_quality, run_quality
 from api.services.quotes.records import (
-    can_see_cost,
     clear_mine,
     create_from_generate,
     delete_record,
@@ -41,8 +40,6 @@ from api.services.quotes.records import (
     get_record_by_file,
     list_records,
     lock_record,
-    _redact_lines,
-    _redact_summary,
     rewrite_xlsx,
 )
 from api.services.quotes.schema import CatalogCandidatesIn, CostQuoteIn, GenerateQuoteIn, VerifyQuoteIn
@@ -55,17 +52,12 @@ router = APIRouter(prefix="/quotes", tags=["quotes"])
 logger = logging.getLogger("api.quotes")
 
 _XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-_QUOTE_MENUS = ("/quotes", "/quotes-cost", "/quotes-budget")
 
 
 def _require_menu(user) -> None:
-    if user_is_admin(user):
-        return
-    if any(can_access_menu(user, href) for href in _QUOTE_MENUS):
-        return
-    if can_access_menu(user, "/quotes"):
-        return
-    raise AppError(ErrorCode.FORBIDDEN, "无权限访问 AI 报价", status_code=403)
+    # 菜单策略已将报价、造价、预算展开为同一组，检查一次即可。
+    if not can_access_menu(user, "/quotes"):
+        raise AppError(ErrorCode.FORBIDDEN, "无权限访问 AI 报价", status_code=403)
 
 
 @router.get("/meta")
@@ -163,7 +155,7 @@ async def quotes_recognize(
     data["stage"] = "verified"
     data["unmatched"] = pending_price_count(data.get("lines") or [])
     if purpose == "quote" and not can_see_cost(user):
-        data["lines"] = _redact_lines(data.get("lines") or [])
+        data["lines"] = redact_lines(data.get("lines") or [])
     logger.info(
         "quote recognize user=%s purpose=%s kb=%s lines=%s unmatched=%s",
         user.username,
@@ -200,7 +192,7 @@ async def quotes_ingest(
                 fh.write(raw)
                 temp_paths.append(Path(fh.name))
         result = ingest(
-            temp_paths,
+            tuple(temp_paths),
             {
                 "projectName": projectName or "",
                 "location": location or "",
@@ -278,23 +270,24 @@ async def quotes_parse_boq(
         if float(r.get("unitPrice") or 0) > 0 and not str(r.get("matchStatus") or "").strip():
             r["matchStatus"] = "official"
     lines = number_lines(lines)
+    dumped = [_dump_line(r) for r in lines]
     payload = {
         "purpose": purpose,
         "stage": "verified",
         "projectName": (projectName or "").strip(),
         "location": (location or "").strip(),
         "durationDays": durationDays,
-        "lines": [_dump_line(r) for r in lines],
+        "lines": dumped,
         "warnings": warnings,
         "catalogCount": len(catalog),
         "unmatched": pending_price_count(lines),
         "catalog": meta,
         "baseId": kb_id,
         "baseName": kb_name,
-        "verify": verify_lines([_dump_line(r) for r in lines], pack_id=packId),
+        "verify": verify_lines(dumped, pack_id=packId),
     }
     if purpose == "quote" and not can_see_cost(user):
-        payload["lines"] = _redact_lines(payload["lines"])
+        payload["lines"] = redact_lines(dumped)
     return ok(payload)
 
 
@@ -323,7 +316,7 @@ async def quotes_cost(body: CostQuoteIn, user: CurrentUser):
     )
     pack = load_pack(body.packId)
     quality = run_quality(costed, summary, pack)
-    schemes = []
+    schemes: list[dict] = []
     if normalize_purpose(body.purpose) == "quote":
         schemes, _, _ = build_schemes(
             cost_ex=Decimal(str(summary["costExTax"])),
@@ -339,8 +332,8 @@ async def quotes_cost(body: CostQuoteIn, user: CurrentUser):
         )
     dumped = [_dump_line(r) for r in costed]
     if body.purpose == "quote" and not can_see_cost(user):
-        dumped = _redact_lines(dumped)
-        summary = _redact_summary(summary) or summary
+        dumped = redact_lines(dumped)
+        summary = redact_summary(summary)
     return ok(
         {
             "stage": "costed",
@@ -377,8 +370,9 @@ async def quotes_generate(body: GenerateQuoteIn, db: DbSession, user: CurrentUse
         payload.get("lineCount"),
     )
     if body.purpose == "quote" and not can_see_cost(user):
-        if isinstance(payload.get("costSummary"), dict):
-            payload["costSummary"] = _redact_summary(payload["costSummary"])
+        summary = payload.get("costSummary")
+        if isinstance(summary, dict):
+            payload["costSummary"] = redact_summary(summary)
         payload["seeCost"] = False
     else:
         payload["seeCost"] = True
@@ -445,31 +439,31 @@ async def quotes_clear_mine(
 @router.get("/records/{record_id}")
 async def quotes_get_record(record_id: str, db: DbSession, user: CurrentUser):
     _require_menu(user)
-    return ok(await get_record(db, record_id, user=user, admin=user_is_admin(user)))
+    return ok(await get_record(db, record_id, user=user))
 
 
 @router.post("/records/{record_id}/export")
 async def quotes_rewrite_record(record_id: str, db: DbSession, user: CurrentUser):
     _require_menu(user)
-    return ok(await rewrite_xlsx(db, record_id, user=user, admin=user_is_admin(user)))
+    return ok(await rewrite_xlsx(db, record_id, user=user))
 
 
 @router.post("/records/{record_id}/lock")
 async def quotes_lock_record(record_id: str, db: DbSession, user: CurrentUser):
     _require_menu(user)
-    return ok(await lock_record(db, record_id, user=user, admin=user_is_admin(user)))
+    return ok(await lock_record(db, record_id, user=user))
 
 
 @router.post("/records/{record_id}/unlock")
 async def quotes_unlock_record(record_id: str, db: DbSession, user: CurrentUser):
     _require_menu(user)
-    return ok(await lock_record(db, record_id, user=user, admin=user_is_admin(user), unlock=True))
+    return ok(await lock_record(db, record_id, user=user, unlock=True))
 
 
 @router.delete("/records/{record_id}")
 async def quotes_delete_record(record_id: str, db: DbSession, user: CurrentUser):
     _require_menu(user)
-    return ok(await delete_record(db, record_id, user=user, admin=user_is_admin(user)))
+    return ok(await delete_record(db, record_id, user=user))
 
 
 @router.get("/files/{file_name}")
@@ -480,7 +474,7 @@ async def quotes_download(
     download_name: str | None = None,
 ):
     _require_menu(user)
-    await get_record_by_file(db, file_name, user=user, admin=user_is_admin(user))
+    await get_record_by_file(db, file_name, user=user)
     path = resolve_quote_file(file_name)
     name = (download_name or path.name).strip().replace("\\", "/").split("/")[-1]
     name = re.sub(r'[\r\n"]+', "", name) or path.name

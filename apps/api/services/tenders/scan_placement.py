@@ -5,11 +5,9 @@ from __future__ import annotations
 import io
 import re
 from hashlib import sha1
-from pathlib import Path
 
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
-from docx.text.paragraph import Paragraph
 
 ALIASES = {
     "id_legal": ("法定代表人身份证", "法人身份证", "法定代表人身份证明"),
@@ -91,7 +89,7 @@ def _cell_frame(el, *, explicit=False):
 
 
 def _heading(el, doc):
-    from api.services.tenders.native_format import _physical_chapter
+    from api.services.tenders.format_index import _physical_chapter
 
     text = _text(el)
     return not _CUE.search(text) and _physical_chapter(el, doc)
@@ -226,7 +224,7 @@ def _defer_boundary(doc, anchor, cursor):
 
 def place_library_scans(doc, brief=None, media=None, slots=None, skip_keys=None, global_pasted: set[str] | None = None, volume=''):
     from api.services.tenders.section_materials import append_section_materials
-    from api.services.tenders.pdf_format import toc_block_ids
+    from api.services.tenders.format_index import toc_block_ids
     notes, handled = append_section_materials(
         doc, slots or [], media,
         list(media or {}), toc_block_ids(doc),

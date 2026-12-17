@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 
 from api.services.bidgen.docx_reader import DocBlock
-from api.services.bidgen.integrated_parser import _FORMAT_CHAPTER
+from api.services.tenders.slice_rules import is_format_start
 from api.services.bidgen.requirements import build_requirement_tree, node_text
 
 _CHAPTER = re.compile(r"^第[一二三四五六七八九十百\d]+章")
@@ -136,8 +136,8 @@ def _deliverables(blocks: list[DocBlock]) -> list[dict]:
 
 def extract_project_facts(blocks: list[DocBlock], info) -> dict:
     """``blocks`` 为招标文件正文块（不含格式章节以外的约束），``info`` 为已解析的 TenderInfo。"""
-    format_start = next((i for i, b in enumerate(blocks) if b.kind == "paragraph" and b.level
-                         and _FORMAT_CHAPTER.fullmatch(b.text)), len(blocks))
+    format_start = next((i for i, b in enumerate(blocks) if b.kind == "paragraph"
+                         and is_format_start(b.text)), len(blocks))
     body = blocks[:format_start]
     lines = []
     for block in body:

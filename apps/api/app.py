@@ -1,18 +1,17 @@
 """FastAPI 应用工厂。
 
 中间件顺序（后 add 的在最外层）：
-  CORS → OperationLog → JWT
-即：先过 CORS，再记日志，最后 JWT。保证 401 响应也带 CORS 头。
+  CORS → 请求诊断 → OperationLog → JWT
+在 CORS 内处理异常，保证 401、500 等响应也带跨域头。
 """
 
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-import logging
 
+from api.diagnostics import install_diagnostics
 from api.middleware import JwtAuthMiddleware, OperationLogMiddleware
 from api.routers import (
     agents,
@@ -20,26 +19,24 @@ from api.routers import (
     audit,
     auth,
     bid_gen,
+    cablepkg,
     health,
     knowledge,
     layouts,
     mcp_servers,
     models,
     prompts,
-    roles,
     quotes,
-    tenders,
+    roles,
     tender_package,
     tender_workbench,
-    cablepkg,
+    tenders,
     users,
     workflows,
 )
 from common import __version__
 from common.config import get_settings
-from common.errors import AppError, ErrorCode
 from common.logging import setup_logging
-from common.response import fail
 
 
 @asynccontextmanager
@@ -95,7 +92,7 @@ async def _lifespan(_app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    setup_logging("DEBUG" if settings.debug else "INFO")
+    setup_logging(settings.effective_log_level)
 
     app = FastAPI(
         title=settings.app_name,
@@ -107,60 +104,17 @@ def create_app() -> FastAPI:
         lifespan=_lifespan,
     )
 
-    app.add_middleware(JwtAuthMiddleware)
-    app.add_middleware(OperationLogMiddleware)
+    app.add_middleware(JwtAuthMiddleware, api_prefix=settings.api_prefix)
+    app.add_middleware(OperationLogMiddleware, api_prefix=settings.api_prefix)
+    install_diagnostics(app)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
-
-    @app.exception_handler(AppError)
-    async def app_error_handler(_: Request, exc: AppError) -> JSONResponse:
-        if exc.status_code >= 500:
-            logging.getLogger("api.app").error("AppError %s: %s", exc.status_code, exc.msg)
-        elif exc.status_code >= 400:
-            logging.getLogger("api.app").warning("AppError %s: %s", exc.status_code, exc.msg)
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=fail(exc.code, exc.msg),
-        )
-
-    @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
-        parts: list[str] = []
-        for err in exc.errors():
-            loc = ".".join(str(x) for x in err.get("loc", ()) if x != "body")
-            msg = str(err.get("msg") or "").strip()
-            if loc and msg:
-                parts.append(f"{loc}: {msg}")
-            elif msg:
-                parts.append(msg)
-        text = "；".join(parts) or "请求参数无效"
-        lowered = text.lower()
-        if "apikey" in lowered.replace("_", "") and (
-            "at least" in lowered or "min_length" in lowered or "required" in lowered
-        ):
-            text = "当前 API 仍要求填写 API Key。局域网模型可填 sk-local；改完代码后请重启后端再留空。"
-        return JSONResponse(
-            status_code=422,
-            content=fail(ErrorCode.VALIDATION, text),
-        )
-
-    @app.exception_handler(Exception)
-    async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        from uuid import uuid4
-        error_id = uuid4().hex[:12]
-        logging.getLogger('api.app').error(
-            'Unhandled request error id=%s method=%s path=%s',
-            error_id, request.method, request.url.path,
-            exc_info=(type(exc), exc, exc.__traceback__),
-        )
-        return JSONResponse(status_code=500, content=fail(
-            ErrorCode.INTERNAL, f'服务处理失败，错误编号：{error_id}，请联系管理员核查日志',
-        ))
 
     app.include_router(health.router)
     app.include_router(health.router, prefix=settings.api_prefix)

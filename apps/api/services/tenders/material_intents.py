@@ -11,6 +11,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from api.services.tenders.material_identity import material_key
+from api.services.tenders.material_slots import DEFAULT_SLOTS
 from api.services.tenders.schema import BidBrief, MaterialDemand, PlaceholderItem
 
 logger = logging.getLogger(__name__)
@@ -41,13 +43,6 @@ def material_source_kind(unit):
         if re.search(r'(?:投标|响应)文件格式|附件清单|资格.*资料',name):
             return 'format'
     return ''
-
-
-def material_key(title: str) -> str:
-    from api.services.tenders.match import normalize_material_title
-
-    canonical = normalize_material_title(re.sub(r'[《》“”"]', '', str(title or '')))
-    return 'material_' + hashlib.sha256(canonical.encode()).hexdigest()[:20]
 
 
 @dataclass
@@ -188,7 +183,7 @@ def source_units(brief: BidBrief, text: str = '', source_path: Path | None = Non
 
 def _demand(brief, unit, title, evidence, catalog, *, suggested='', condition='', review=False, mode='attachment', origin='structure'):
     from api.services.tenders.match import attachment_catalog_item, material_request_title, material_sources
-    from api.services.tenders.categories import item_volume, slot_volume
+    from api.services.tenders.volume_rules import item_volume, slot_volume
 
     title = material_request_title(re.sub(r'[《》]', '', title), evidence)[:180] or '资料要求待核对'
     request = PlaceholderItem(key='', title=title, hint=evidence)
@@ -230,7 +225,7 @@ def structural_demands(brief, units, catalog):
         # A dedicated material/form heading is itself structural evidence, even
         # without a submission verb. Semantics reviews it with the whole source.
         if compact(unit.text)==compact(unit.section) and len(unit.text)<100:
-            from api.services.tenders.native_format import _key
+            from api.services.tenders.format_index import _key
             from api.services.tenders.outline import is_invite_pack_title
             title=_key(unit.text)
             concrete=any(m.group() not in {'资料','材料','附件'} for m in _ARTIFACT.finditer(title))
@@ -276,7 +271,6 @@ def structural_demands(brief, units, catalog):
 
 
 def _catalog(catalog):
-    from api.services.tenders.placeholders import DEFAULT_SLOTS
     return list({s.key: s for s in [*DEFAULT_SLOTS, *(catalog or [])] if s.key}.values())
 
 
@@ -540,7 +534,7 @@ async def recognize_material_demands(brief: BidBrief, *, catalog=None, text='', 
     rejected = 0
     for demand in demands:
         name=compact(demand.title)
-        from api.services.tenders.section_materials import material_name
+        from api.services.tenders.material_ownership import material_name
         if not material_name(demand.title):
             rejected+=1
             continue
@@ -603,7 +597,7 @@ def sync_material_outcomes(target, rendered):
 def enforce_material_outcomes(doc, brief, *, media=None, slots=None, volume='full'):
     """Supplement list sections only; source forms never receive synthetic blocks."""
     from api.services.tenders.section_materials import append_section_materials, fill_form_gaps
-    from api.services.tenders.pdf_format import toc_block_ids
+    from api.services.tenders.format_index import toc_block_ids
     demands = [d for d in brief.materialDemands if applicable(d, brief, volume)]
     catalog = {s.key: s for s in slots or []}
     for demand in demands:

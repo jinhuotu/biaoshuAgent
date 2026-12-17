@@ -21,13 +21,30 @@ from docx.shared import Cm, Pt, RGBColor
 from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 
+from api.services.tenders.section_index import (
+    _SLOT_GAP_STYLE,
+    _para_text,
+    _body_block,
+    _is_slot_gap,
+    _slot_blank,
+)
+from api.services.tenders.material_ownership import _embed_files, _IMAGE_EXT
+from api.services.tenders.material_placement import place_materials
+from api.services.tenders import material_catalog, material_slots
+from api.services.tenders.material_slots import DEFAULT_SLOTS, normalize_slot_keys
 from api.services.tenders.schema import PlaceholderItem
+
+# 兼容旧调用方，清单合并与识别规则独立于本文件的 Word 渲染逻辑。
+collect_slots = material_catalog.collect_slots
+_material_keys = material_catalog.section_material_keys
+CRITICAL_SLOT_KEYS = material_slots.CRITICAL_SLOT_KEYS
+TECH_DRAWING_KEY = material_slots.TECH_DRAWING_KEY
+TECH_DRAWING_SLOT = material_slots.TECH_DRAWING_SLOT
 
 logger = logging.getLogger("api.tenders")
 
 _SONG = "宋体"
 _CN_ORD = "一二三四五六七八九十"
-_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 # 证件类写入 Word；合同/财税等 PDF 仍占位，避免生成卡住。
 _EMBED_SCAN_KEYS = frozenset({"id_legal", "id_agent"})
@@ -54,142 +71,23 @@ _ID_ASPECT_MIN = 1.22
 _ID_ASPECT_MAX = 1.98
 _HEADING_CM = 1.1
 _BOX_CM = 5.4
-_SLOT_GAP_STYLE = "TenderAttachmentGap"
 _SLOT_CLEARANCE_STYLE = "TenderTableClearance"
 _SLOT_GAP_CM = 0.5
 _IMAGE_MAX_H_CM = 12.0
 _TWIPS_PER_CM = 567
 _EMU_PER_CM = 360000.0
 
-DEFAULT_SLOTS: tuple[PlaceholderItem, ...] = (
-    PlaceholderItem(
-        key="id_legal",
-        title="法定代表人身份证正反面",
-        hint="可放多位法定代表人。每人上传正面和反面，正面识别姓名和证号；做标书时再选本标用谁。",
-    ),
-    PlaceholderItem(
-        key="id_agent",
-        title="授权代理人身份证及近半年社保缴纳证明",
-        hint="法人亲自投标可划掉本项。须为本人证件。",
-    ),
-    PlaceholderItem(
-        key="license",
-        title="营业执照",
-        hint="企业法人营业执照副本扫描件，不要用身份证或其他证件顶替。",
-    ),
-    PlaceholderItem(
-        key="bank_permit",
-        title="开户许可证",
-        hint="基本账户开户许可证扫描件。",
-    ),
-    PlaceholderItem(
-        key="iso",
-        title="ISO/质量管理体系认证证书",
-        hint="按邀请书资质标题一对一提供，不要拿其他证书顶。",
-    ),
-    PlaceholderItem(
-        key="perf",
-        title="类似项目合同及发票",
-        hint="签约主体须与本次投标人一致。上传后识别项目、签约主体和合同金额，按本次招标条款筛选。",
-    ),
-    PlaceholderItem(
-        key="finance",
-        title="近三年财务审计报告 / 完税证明",
-        hint="按招标文件资格审查条款提供。纳税完税放本项，不要和社保证明混放。",
-    ),
-    PlaceholderItem(
-        key="social",
-        title="社保缴纳证明",
-        hint="近半年社保缴纳证明。与纳税完税、身份证分开上传。",
-    ),
-    PlaceholderItem(
-        key="credit",
-        title="信用中国查询页及国家企业信用信息公示（股东）",
-        hint="截图须含查询日期。",
-    ),
-    PlaceholderItem(
-        key="product",
-        title="所投产品检测报告 / 认证 / 参数证明",
-        hint="产品型号、参数和认证应与招标要求一致。",
-    ),
-    PlaceholderItem(
-        key="bond",
-        title="投标保证金缴存回单",
-        hint="按邀请书载明的金额与账户缴纳后替换。",
-    ),
-    PlaceholderItem(
-        key="seal",
-        title="投标文件签章页",
-        hint="逐页盖投标人公章；法定代表人签字或盖章。",
-    ),
-)
-
-CRITICAL_SLOT_KEYS = frozenset(item.key for item in DEFAULT_SLOTS if item.key != 'product')
-
-# Evidence comes from this invitation, never from the library's own descriptions.
-_MATERIAL_SECTION_MARKS = (
-    ('id_legal', ('法定代表人身份证', '法人身份证', '法人代表身份证')),
-    ('id_agent', ('代理人身份证', '被授权人身份证', '委托人身份证')),
-    ('license', ('营业执照', '独立承担民事责任', '独立法人资格')),
-    ('bank_permit', ('开户许可', '基本账户', '基本存款账户', '基本户')),
-    ('finance', (
-        '财务状况', '财务审计', '审计报告', '财务报告', '财务报表', '财务会计制度',
-        '完税证明', '纳税证明', '纳税凭证', '依法缴纳税收', '税收及社会保障',
-    )),
-    ('social', ('社保缴纳', '社保缴费', '社保证明', '社会保障资金')),
-    ('credit', ('信用中国', '信用记录', '信用查询', '失信查询', '企业信用信息公示')),
-    ('perf', ('业绩', '类似项目', '合同及发票', '履约证明')),
-    ('iso', ('资质证书', '资质证明', '资质材料', '质量体系', '体系认证', 'iso')),
-    ('bond', ('投标保证金', '保证金回单', '保证金缴存', '保证金缴纳')),
-    ('seal', ('签章页', '盖章页', '印鉴备案', '印鉴及签字')),
-)
-
-
-def _material_keys(text: str) -> list[str]:
-    compact = re.sub(r'\s+', '', text or '').lower()
-    keys = []
-    for key, marks in _MATERIAL_SECTION_MARKS:
-        for mark in marks:
-            start = compact.find(mark)
-            if start < 0:
-                continue
-            before, after = compact[max(0, start - 12):start], compact[start + len(mark):]
-            if (re.search(r'(?:无需|无须|免交|免缴|不收取|不要求).{0,4}$', before)
-                    or re.match(r'[：:]?(?:不收取|免交|免缴|无需提供|无须提供)', after)):
-                continue
-            keys.append(key)
-            break
-    keys.extend(_paste_box_keys(compact))
-    if compact in {'资质', '资质要求'} and 'iso' not in keys:
-        keys.append('iso')
-    return keys
-
 
 def _with_format_paste(invitation_id: str, source: str) -> str:
     invite = (invitation_id or "").strip()
     if not invite:
         return source or ""
-    from api.services.tenders.pdf_format import format_paste_source
+    from api.services.tenders.format_source import format_paste_source
 
     extra = format_paste_source(invite)
     if not extra:
         return source or ""
     return ((source or "").rstrip() + "\n" + extra).strip()
-
-
-def _paste_box_keys(compact: str) -> list[str]:
-    if "此处粘贴" not in compact and "在此粘贴" not in compact:
-        return []
-    keys = []
-    if "营业执照" in compact:
-        keys.append("license")
-    if any(word in compact for word in ("纳税", "完税", "税收", "财务", "审计")):
-        keys.append("finance")
-    if "社保" in compact or "社会保障" in compact:
-        keys.append("social")
-    if "身份证" in compact:
-        keys.append("id_agent" if ("委托" in compact or "代理" in compact) else "id_legal")
-    return keys
 
 
 def _bid_material_keys(outline_items: list | None, requirements: list | None,
@@ -215,29 +113,10 @@ def _bid_material_keys(outline_items: list | None, requirements: list | None,
         keys.extend(_material_keys(line))
     return normalize_slot_keys(keys)
 
-TECH_DRAWING_KEY = "tech_drawings"
-TECH_DRAWING_SLOT = PlaceholderItem(
-    key=TECH_DRAWING_KEY,
-    title="本项目图纸",
-    hint="本标平面图、系统图或施工图。换一份邀请书需重新上传，不要用其他项目图纸。",
-)
-
 _PERF_NOTE = (
     "【待补】请粘贴本次投标人作为签约主体的合同及招标要求的证明材料。"
     "按本标邀请书业绩门槛筛选，禁止使用其他公司业绩。"
 )
-
-
-def normalize_slot_keys(keys: list[str] | None) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in keys or []:
-        key = str(raw or "").strip()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        out.append(key)
-    return out
 
 
 def this_bid_keys(
@@ -338,100 +217,6 @@ def _always_in_bid_scan(item: PlaceholderItem) -> bool:
     return any(any(m in blob for m in marks) for _, marks in _ALWAYS_SCAN_MARKS)
 
 
-def collect_slots(
-    extra: list[PlaceholderItem] | None = None,
-    *,
-    catalog: list[PlaceholderItem] | None = None,
-    include_keys: list[str] | None = None,
-    outline_items: list | None = None,
-) -> list[PlaceholderItem]:
-    """资料库清单 + 邀请书多出来的资料项（按 key 去重，后者可改说明）。
-
-    include_keys 为 None 时返回合并后的全部项（资料库列表）；传入列表则只保留本标要写入 Word 的项。
-    """
-    from api.services.tenders.material_identity import material_key_aliases
-
-    dismissed = set(getattr(catalog, 'dismissed_keys', ()))
-    real_keys = set(getattr(catalog, 'real_keys', ()))
-    base_items = list(catalog) if catalog is not None else list(DEFAULT_SLOTS)
-    present = {item.key for item in base_items}
-    base_items.extend(item for item in DEFAULT_SLOTS if item.key not in present)
-    by_key: dict[str, PlaceholderItem] = {
-        item.key: item.model_copy() for item in base_items if item.key
-    }
-    for item in extra or []:
-        title = (item.title or "").strip()
-        if not title:
-            continue
-        key = (item.key or "").strip() or f"extra_{len(by_key) + 1}"
-        hint = (item.hint or "").strip()
-        if key in by_key:
-            current = by_key[key]
-            by_key[key] = PlaceholderItem(
-                key=key,
-                title=item.title if item.demandIds else current.title,
-                hint=hint or current.hint,
-                attachToSection=(item.attachToSection or current.attachToSection or ""),
-                demandIds=list(item.demandIds or current.demandIds),
-            )
-        else:
-            by_key[key] = PlaceholderItem(
-                key=key,
-                title=title,
-                hint=hint or "请按招标文件要求补附",
-                attachToSection=item.attachToSection or "",
-                demandIds=list(item.demandIds),
-            )
-    aliases = material_key_aliases(list(by_key.values()))
-    dismissed = {aliases.get(key, key) for key in dismissed}
-    real_keys = {aliases.get(key, key) for key in real_keys}
-    merged: dict[str, PlaceholderItem] = {}
-    for key, item in by_key.items():
-        canonical = aliases[key]
-        if canonical in dismissed and canonical not in real_keys:
-            continue
-        current = merged.get(canonical)
-        if current is None:
-            merged[canonical] = item.model_copy(update={'key': canonical})
-        else:
-            current.demandIds = list(dict.fromkeys([*current.demandIds, *item.demandIds]))
-            current.attachToSection = current.attachToSection or item.attachToSection
-            current.hint = current.hint or item.hint
-    by_key = merged
-    # Supply attachment routing metadata to the existing placement functions.
-    # A broad qualification heading can own an explicit business-license request.
-    for slot in by_key.values():
-        if slot.attachToSection:
-            continue
-        candidates = [item for item in outline_items or [] if not getattr(item, 'skipped', False)]
-        # Prefer a dedicated chapter over an incidental mention in a letter.
-        for attrs in (('title', 'rawTitle'), ('body', 'inviteExcerpt')):
-            hit = next((item for item in candidates
-                        if (attrs[0] == 'title' or getattr(item, 'kind', '')
-                            not in {'letter', 'legal_id', 'auth', 'quote'})
-                        and slot.key in _material_keys('\n'.join(
-                            str(getattr(item, attr, '') or '') for attr in attrs))), None)
-            if hit is not None:
-                slot.attachToSection = getattr(hit, 'rawTitle', '') or hit.title
-                break
-    if include_keys is None:
-        return list(by_key.values())
-    ordered: list[PlaceholderItem] = []
-    seen: set[str] = set()
-    for key in normalize_slot_keys(include_keys):
-        key = aliases.get(key, key)
-        if key in dismissed and key not in real_keys:
-            continue
-        item = by_key.get(key)
-        if item is None and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,95}',key):
-            item = PlaceholderItem(key=key,title=key,hint='本次标书明确要求的资料，名称待核对，请补充后上传')
-        if item is None or key in seen:
-            continue
-        seen.add(key)
-        ordered.append(item)
-    return ordered
-
-
 def _is_credit_slot(slot: PlaceholderItem) -> bool:
     if (slot.key or "").strip() == "credit":
         return True
@@ -505,7 +290,7 @@ def find_material_anchor(document, key: str) -> tuple[object, str] | None:
         return None
     paragraphs = list(document.paragraphs)
     excluded, directory = set(), False
-    from api.services.tenders.technical_toc import _regions
+    from api.services.tenders.directory_guard import toc_regions as _regions
 
     excluded.update(node for region in _regions(document) for host in region for node in host.iter())
     for paragraph in paragraphs:
@@ -752,7 +537,7 @@ def inline_id_scans(
 ) -> int:
     """Compatibility adapter for identity material at its owned block boundary."""
     slot=empty_slot or PlaceholderItem(key='id_legal',title='法定代表人身份证')
-    from api.services.tenders.pdf_format import toc_block_ids
+    from api.services.tenders.format_index import toc_block_ids
     anchor,_=_locate_note(doc,slot,set(),toc_block_ids(doc))
     if anchor is None:
         raise ValueError('No owned identity attachment site for '+slot.title)
@@ -826,10 +611,6 @@ def _level1_core(text: str) -> str:
     n = re.sub(r"^[一二三四五六七八九十]{1,3}、", "", n)
     n = re.sub(r"^\d+[.、]", "", n)
     return n
-
-
-def _para_text(el) -> str:
-    return "".join(node.text or "" for node in el.iter(qn("w:t")))
 
 
 _NO_PASTE = {
@@ -975,13 +756,6 @@ def _move_after(doc: Document, last_el, marker) -> None:
     _merge_slot_gaps(doc)
 
 
-def _body_block(anchor):
-    """单元格、表格行或文本框内的锚点必须提升到正文直属块。"""
-    while anchor.getparent() is not None and anchor.getparent().tag != qn("w:body"):
-        anchor = anchor.getparent()
-    return anchor
-
-
 def _floating_table_cm(block) -> float:
     """浮动范本表的占用高度；Choice/Fallback 取最大值，不能重复累加。"""
     heights = []
@@ -1036,7 +810,7 @@ def _slot_anchor(anchor):
     anchor = _slot_before_boundary(anchor)
     # Direct placement callers use the same semantic sentence-group boundary as
     # the section planner, including blank paragraphs before a following table.
-    from api.services.tenders.section_materials import _sentence_boundary
+    from api.services.tenders.section_index import _sentence_boundary
     group = [anchor]
     cursor = anchor.getnext()
     while cursor is not None and cursor.tag != qn('w:sectPr'):
@@ -1119,7 +893,6 @@ def _drop_after(doc: Document, anchor_el, slot: PlaceholderItem, files: list[Pat
         placed = bool(files and _insert_slot_media(doc,files if complete else files[:2],
             max_pages=2**31-1 if complete else _SLOT_PDF_MAX_PAGES,compact_pair=identity))
         if not placed:
-            name=(slot.title or '待补资料').removeprefix('对应').strip()
             _draw_box(doc,slot)
         _move_after(doc,anchor_el,anchor_el)
         added=[node for node in list(body)[list(body).index(anchor_el)+1:] if node.tag != qn('w:sectPr')]
@@ -1172,33 +945,6 @@ def _drop_after(doc: Document, anchor_el, slot: PlaceholderItem, files: list[Pat
             if sect is not None:sect.addprevious(node)
             else:body.append(node)
     return placed
-
-
-def _slot_blank(doc, node):
-    """Only reuse genuine body whitespace, never source anchors or boundaries."""
-    if node.tag != qn('w:p') or _para_text(node).strip() or _is_slot_gap(node):
-        return False
-    protected = ('drawing', 'pict', 'object', 'tbl', 'sectPr', 'br', 'lastRenderedPageBreak',
-                 'bookmarkStart', 'bookmarkEnd', 'fldChar', 'instrText', 'sdt', 'pBdr', 'numPr', 'framePr')
-    if any(next(node.iter(qn('w:' + name)), None) is not None for name in protected):
-        return False
-    # Textless is not necessarily empty: symbols, footnote references and
-    # review/permission anchors are source content too.
-    if any(child.tag not in {qn('w:pPr'), qn('w:r')} for child in node):
-        return False
-    if any(child.tag not in {qn('w:rPr'), qn('w:t'), qn('w:tab')}
-           for run in node.findall(qn('w:r')) for child in run):
-        return False
-    from api.services.tenders.word_structure import outline_level
-    if outline_level(doc, node):
-        return False
-    para = Paragraph(node, doc._body)
-    style = para.style
-    while style is not None:
-        if style.paragraph_format.page_break_before:
-            return False
-        style = style.base_style
-    return not para.paragraph_format.page_break_before
 
 
 def _slot_metrics_cm(doc, node):
@@ -1748,7 +1494,7 @@ def _near_label(el) -> str:
 
 def _locate_note(doc: Document, slot: PlaceholderItem, banned: set, toc_els: list, *, section_head=None, section_body=None):
     """Specified site -> blank run -> table end -> owned section end only."""
-    from api.services.tenders.section_materials import sections, section_type, attachment_anchors, _heading_text, _key
+    from api.services.tenders.section_index import sections, section_type, attachment_anchors, _heading_text, _key
     scopes = [(section_head,section_body or [],0)] if section_head is not None else sections(doc,set(banned)|set(toc_els))
     for head, body, _ in scopes:
         if section_head is None:
@@ -1867,25 +1613,6 @@ def _cue_anchor(head):
     return found
 
 
-def _embed_files(slot: PlaceholderItem, media, key: str) -> list[Path]:
-    out = []
-    for item in (media or {}).get(key) or []:
-        path = item if isinstance(item, Path) else Path(str(item))
-        try:
-            if not path.is_file():
-                continue
-        except OSError:
-            continue
-        if path.suffix.lower() in _IMAGE_EXT | {".pdf"}:
-            from api.services.tenders.match import material_content_check
-            evidence = material_content_check(slot, path)
-            if not evidence['reason']:
-                out.append(path)
-    import logging
-    logging.getLogger(__name__).info('material embed key=%s mapping_present=%s input=%s usable=%s paths=%s',key,key in (media or {}),len((media or {}).get(key) or []),len(out),[str(p) for p in out])
-    return out
-
-
 def _files_for_blurb(text: str, by_key: dict, media):
     from api.services.tenders.match import find_catalog_item, scan_slot_key
 
@@ -1932,6 +1659,28 @@ def _write_none_letter(doc: Document, head) -> str:
     return "「资格审查其他材料」栏为空，已补无声明"
 
 
+def insert_material(doc, anchor, slot, files, *, wording=""):
+    """在完整正文块之后插入资料。失败时撤掉本次新增块，保留原表。"""
+    anchor = _body_block(anchor)
+    if anchor is None or anchor.getparent() is not doc.element.body:
+        raise ValueError("Material anchor is not a complete body block: " + slot.key)
+    original_text = _para_text(anchor)
+    original_xml = anchor.xml
+    before = set(doc.element.body)
+    try:
+        result = _drop_after(
+            doc, anchor, slot, files, complete=True, at_marker=True, wording=wording
+        )
+        if original_text and anchor.xml != original_xml:
+            raise ValueError("Source block changed during material insertion: " + slot.key)
+    except Exception:
+        for block in list(doc.element.body):
+            if block not in before:
+                doc.element.body.remove(block)
+        raise
+    return result
+
+
 def place_unmatched_slots(
     doc: Document,
     *,
@@ -1944,32 +1693,33 @@ def place_unmatched_slots(
     global_pasted: set[str] | None = None,
 ) -> list[str]:
     """Preserve source blocks; append supplements only to material-list sections."""
-    from api.services.tenders.pdf_format import toc_block_ids
-    from api.services.tenders.section_materials import append_section_materials
+    from api.services.tenders.format_index import toc_block_ids
 
     catalog = {slot.key: slot for slot in slots or []}
-    keys = list(required_keys or [])
     for requirement in requirements or []:
         # Only evidence-bound requirements belong to the attachment renderer;
         # text responses and fixed forms are handled by their original fields.
-        key = (getattr(requirement, 'slotKey', '') or '').strip()
-        if not key or getattr(requirement, 'targetKind', '') == 'format':
+        key = (getattr(requirement, "slotKey", "") or "").strip()
+        if not key or getattr(requirement, "targetKind", "") == "format":
             continue
-        requirement_volume = (getattr(requirement, 'volume', '') or '').strip()
+        requirement_volume = (getattr(requirement, "volume", "") or "").strip()
         if volume and requirement_volume and requirement_volume != volume:
             continue
         if key not in catalog:
-            name = (getattr(requirement, 'targetTitle', '') or '').strip()
+            name = (getattr(requirement, "targetTitle", "") or "").strip()
             if name:
                 catalog[key] = PlaceholderItem(
-                    key=key, title=name,
-                    attachToSection=getattr(requirement, 'attachToSection', '') or '',
+                    key=key,
+                    title=name,
+                    attachToSection=getattr(requirement, "attachToSection", "") or "",
                 )
-        if key not in keys:
-            keys.append(key)
-    notes, handled = append_section_materials(
-        doc, list(catalog.values()), media, keys, toc_block_ids(doc),
-        set(skip_keys or ()) | set(global_pasted or ()),
+    # 保留 required_keys 和 skip_keys 参数兼容旧调用。只有实际写入结果可用于去重。
+    notes, handled = place_materials(
+        doc,
+        list(catalog.values()),
+        media,
+        toc_block_ids(doc),
+        insert_material=insert_material,
     )
     if global_pasted is not None:
         global_pasted.update(handled)
@@ -1981,7 +1731,7 @@ def draw_placeholder_box(doc: Document, slot: PlaceholderItem | None = None, *, 
     if after is not None:
         anchor = after._element if hasattr(after,'_element') else after
     else:
-        from api.services.tenders.pdf_format import toc_block_ids
+        from api.services.tenders.format_index import toc_block_ids
         anchor,_ = _locate_note(doc,slot,set(),toc_block_ids(doc))
     if anchor is None:
         raise ValueError('No owned chapter boundary for material '+slot.title)
@@ -2128,13 +1878,6 @@ def _write_subheading(doc: Document, index: int, title: str) -> None:
     para.paragraph_format.keep_with_next = True
     run = para.add_run(f"（{_ordinal(index)}）{title}")
     _font(run, 14, bold=True)
-
-
-def _is_slot_gap(el) -> bool:
-    if el is None or el.tag != qn("w:p"):
-        return False
-    style = el.find("w:pPr/w:pStyle", el.nsmap)
-    return style is not None and style.get(qn("w:val")) == _SLOT_GAP_STYLE
 
 
 def _is_slot_clearance(el) -> bool:

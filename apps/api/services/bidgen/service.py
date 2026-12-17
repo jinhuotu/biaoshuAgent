@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from api.services.bidgen.analysis import analyze_tender, risk_check, write_report
-from api.services.bidgen.archive import ARCHIVE_SUFFIXES, ArchiveEntry, unpack_archive
+from api.services.bidgen.archive import ARCHIVE_SUFFIXES, ArchiveEntry, flatten_entries, unpack_archive
 from api.services.bidgen.cable_knowledge import BASIS_PENDING
 from api.services.bidgen.charts import add_charts
 from api.services.bidgen.composer import compose_document, volume_of
@@ -35,6 +35,7 @@ _MAX_REROLLS = 5
 # 解析规则版本：解析器（格式目录、评分、项目事实、需求结构）有改动时递增。
 # 旧版本解析的任务在打开或生成时用任务目录里保留的原件自动重新解析，不需要重新上传。
 PARSER_VERSION = 10  # 10：识别独立评分标准附件及物资品类权重
+FUSION_PARSER_VERSION = 13  # 融合版正文中的招标编号、截止时间和招标主体
 
 
 class TaskNotFound(LookupError):
@@ -90,15 +91,22 @@ class BidGenService:
     def _save(self, state: dict) -> None:
         state["updatedAt"] = datetime.now().isoformat(timespec="seconds")
         target = self._root / state["id"] / "state.json"
-        target.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        staging = target.with_suffix(f".{uuid4().hex}.tmp")
+        try:
+            staging.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            staging.replace(target)
+        finally:
+            staging.unlink(missing_ok=True)
 
-    def list_tasks(self) -> list[dict]:
+    def list_tasks(self, fusion: bool = False) -> list[dict]:
         tasks = []
         for folder in self._root.iterdir():
             state_file = folder / "state.json"
             if not state_file.is_file():
                 continue
             state = json.loads(state_file.read_text(encoding="utf-8"))
+            if (state.get("mode") == "fusion") != fusion:
+                continue
             tender = state["tender"]
             tasks.append(
                 {
@@ -123,21 +131,34 @@ class BidGenService:
 
     def _refresh(self, state: dict) -> dict:
         """解析规则升级后，用任务目录中的原件重新解析；原件缺失或解析失败时保留原结果。"""
-        if state.get("parserVersion") == PARSER_VERSION:
+        fusion = state.get("mode") == "fusion"
+        version = FUSION_PARSER_VERSION if fusion else PARSER_VERSION
+        if state.get("parserVersion") == version:
             return state
         workspace = self._folder(state["id"]) / "workspace"
+        def failed(reason):
+            if fusion:
+                # 本次只读保留旧版，原件恢复后下次打开仍会重试。
+                state["tender"].setdefault("warnings", []).append(
+                    f"{state['archiveName']}：{reason}，显示上次解析结果。请恢复任务原件后重新打开。")
+            return state
+
         if not state.get("tree") or not workspace.is_dir():
-            return state  # 没有原件可重新解析
+            return failed("缺少工作目录或原文件清单")
         try:
             entries = [self._entry_from_dict(item) for item in state["tree"]]
-            tender = parse_tender_package(entries, workspace, state["archiveName"]).to_dict()
+            if fusion:
+                for entry in flatten_entries(entries):
+                    if entry.suffix == ".docx" and not entry.is_word_lock_file and not (workspace / entry.storage_path).is_file():
+                        return failed(f"{entry.logical_path} 缺失")
+            tender = parse_tender_package(entries, workspace, state["archiveName"], fusion=fusion).to_dict()
         except Exception:  # noqa: BLE001 - 旧任务的原件可能已被清理
-            return state
+            return failed("重新解析失败")
         state["tender"] = tender
         codes = {lot["lot_code"] for lot in tender.get("lots", [])}
         kept = [code for code in state["selection"].get("lotCodes", []) if code in codes]
         state["selection"]["lotCodes"] = kept or self._default_lots(tender)
-        state["parserVersion"] = PARSER_VERSION
+        state["parserVersion"] = version
         self._save(state)
         return state
 
@@ -145,7 +166,7 @@ class BidGenService:
         shutil.rmtree(self._folder(task_id))
 
     # ---- 上传与解析 ----
-    def create_task(self, file_name: str, source: Path) -> dict:
+    def create_task(self, file_name: str, source: Path, fusion: bool = False) -> dict:
         """``source`` 为已落盘的上传文件；解析失败时不留下半成品任务。"""
         name = Path(file_name.replace("\\", "/")).name
         suffix = Path(name).suffix.lower()
@@ -167,7 +188,7 @@ class BidGenService:
                     ArchiveEntry(name=name, logical_path=name, chain=[], depth=0, suffix=suffix,
                                  size=archive.stat().st_size, storage_path=name)
                 ]
-            tender = parse_tender_package(entries, workspace, name).to_dict()
+            tender = parse_tender_package(entries, workspace, name, fusion=fusion).to_dict()
         except Exception:
             shutil.rmtree(folder, ignore_errors=True)
             raise
@@ -175,6 +196,7 @@ class BidGenService:
         state = {
             "id": task_id,
             "archiveName": name,
+            **({"mode": "fusion"} if fusion else {}),
             "status": STATUS_PARSED,
             "createdAt": now,
             "updatedAt": now,
@@ -182,7 +204,7 @@ class BidGenService:
             "tender": tender,
             "selection": {"lotCodes": self._default_lots(tender), "packageNo": tender.get("package_no", ""), "signDate": ""},
             "result": None,
-            "parserVersion": PARSER_VERSION,
+            "parserVersion": FUSION_PARSER_VERSION if fusion else PARSER_VERSION,
         }
         self._save(state)
         return self._public(state)
@@ -324,6 +346,7 @@ class BidGenService:
         return {
             "id": state["id"],
             "archiveName": state["archiveName"],
+            **({"mode": "fusion"} if state.get("mode") == "fusion" else {}),
             "status": state["status"],
             "createdAt": state["createdAt"],
             "updatedAt": state["updatedAt"],
@@ -368,9 +391,12 @@ class BidGenService:
                         "rule": c["rule"],
                         "sourcePath": c.get("source_path", ""),
                         "tiers": c.get("tiers", []),
+                        "details": c.get("details") or None,
                     }
                     for c in tender["criteria"]
                 ],
+                "scoreGroups": tender.get("score_groups", []),
+                "vetoConditions": tender.get("veto_conditions", []),
                 "scoringWeights": tender.get("scoring_weights", {}),
                 "formatItems": [
                     {
@@ -383,6 +409,7 @@ class BidGenService:
                         "notApplicable": f["not_applicable"],
                         "port": f["port"],
                         "submissionMode": f.get("submission_mode", ""),
+                        "details": f.get("details") or None,
                     }
                     for f in tender["format_items"]
                 ],

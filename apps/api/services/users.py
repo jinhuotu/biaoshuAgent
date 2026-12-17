@@ -13,13 +13,14 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
 
-from api.services.menus import DEFAULT_NEW_ROLE_MENUS, menus_of_role, sanitize_role_menus
+from api.services.menu_policy import DEFAULT_NEW_ROLE_MENUS, menus_of_role, sanitize_role_menus
+from api.services.permissions import ADMIN_ROLE_CODE, user_is_admin
 from common.errors import AppError, ErrorCode
 from common.security import hash_password
 from db.models.role import Role, UserRole
 from db.models.user import User
 
-_PROTECTED_ROLE_CODES = frozenset({"admin"})
+_PROTECTED_ROLE_CODES = frozenset({ADMIN_ROLE_CODE})
 
 
 async def _generate_unique_role_code(db: AsyncSession) -> str:
@@ -200,6 +201,14 @@ async def list_users(db: AsyncSession) -> list[dict[str, Any]]:
     return [to_user_item(u) for u in result.scalars().all()]
 
 
+async def find_user_by_username(db: AsyncSession, username: str) -> User | None:
+    """登录和请求鉴权都按用户名预加载角色。停用账号由各入口按原有约定处理。"""
+    result = await db.execute(
+        select(User).options(selectinload(User.roles)).where(User.username == username)
+    )
+    return result.scalar_one_or_none()
+
+
 async def get_user(db: AsyncSession, user_id: int) -> User:
     result = await db.execute(
         select(User).options(selectinload(User.roles)).where(User.id == user_id)
@@ -322,23 +331,17 @@ async def reset_password(db: AsyncSession, *, user_id: int, password: str) -> No
     await db.commit()
 
 
-def _is_admin_user(user: User) -> bool:
-    if user.is_superuser:
-        return True
-    return any(getattr(r, "code", None) == "admin" for r in (user.roles or []))
-
-
 async def delete_user(db: AsyncSession, *, user_id: int, actor_id: int) -> None:
     user = await get_user(db, user_id)
     if user.id == actor_id:
         raise AppError(ErrorCode.BAD_REQUEST, "不能删除当前登录账号", status_code=400)
 
-    if _is_admin_user(user):
+    if user_is_admin(user):
         result = await db.execute(
             select(User).options(selectinload(User.roles)).where(User.id != user.id)
         )
         others = result.scalars().all()
-        if not any(_is_admin_user(u) for u in others):
+        if not any(user_is_admin(u) for u in others):
             raise AppError(
                 ErrorCode.BAD_REQUEST,
                 "不能删除唯一的管理员账号",

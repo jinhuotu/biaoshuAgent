@@ -7,12 +7,12 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.services.tenders.categories import tech_plan_text
-from api.services.tenders.placeholders import DEFAULT_SLOTS, normalize_slot_keys
-from api.services.tenders.schema import BidBrief, COMPANY_FIELD_KEYS
+from api.services.document_rules.bidder import foreign_bidder, same_company
+from api.services.tenders.material_slots import DEFAULT_SLOTS, normalize_slot_keys
+from api.services.tenders.schema import COMPANY_FIELD_KEYS, BidBrief
+from api.services.tenders.tech_text import tech_plan_text
 from db.models.tender import TenderRecord
 
-from api.services.tenders.company_identity import same_company, foreign_bidder
 _HISTORY_LIMIT = 5
 
 _SLOT_TITLE = {item.key: item.title for item in DEFAULT_SLOTS if item.key}

@@ -140,8 +140,8 @@ def existing_sections(brief):
     """Read available anchors without adding or changing any outline items."""
     from docx import Document
     from api.services.tenders.assets import find_chapter5_template
-    from api.services.tenders.pdf_format import format_docx_path, toc_block_ids
-    from api.services.tenders.native_format import _physical_chapter, _text
+    from api.services.tenders.format_index import _physical_chapter, _text, toc_block_ids
+    from api.services.tenders.format_source import format_docx_path
     titles = [i.title for i in brief.outlineItems if not i.skipped]
     # Do not call _word_format_file: that helper can regenerate a format cache.
     source = format_docx_path(brief.invitationId) if brief.invitationId else None
@@ -227,7 +227,7 @@ def preflight(owner, brief):
 def generation_inputs(owner, brief, slots, media):
     """Adapt opt-in scans/references using existing generator arguments only."""
     from api.services.tenders.schema import PlaceholderItem
-    from api.services.tenders.native_format import _key
+    from api.services.tenders.format_index import _key
     from api.services.tenders.source_match import match_source, require_source_match
 
     if not any(c.enabled for c in brief.materialSelections.values()):
@@ -253,9 +253,9 @@ def generation_inputs(owner, brief, slots, media):
             if match.status == 'unmatched':
                 notes.append(f"{item['filename']}：与本项目不匹配，未采用")
                 continue
-            from api.services.tenders.gen_tech_plan import _source_dir
+            from api.services.tenders.technical_sources import source_dir
             source_id = item['id'][:16]
-            folder = _source_dir()
+            folder = source_dir()
             (folder / f'{source_id}.txt').write_text(text, encoding='utf-8')
             (folder / f'{source_id}.meta.json').write_text(
                 json.dumps({'filename': item['filename']}, ensure_ascii=False), encoding='utf-8')

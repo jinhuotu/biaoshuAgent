@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 import hashlib
-import json
-import re
-from pathlib import Path
+import logging
+import time
 from datetime import UTC, date, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import and_, func, or_, select
@@ -28,8 +27,43 @@ from api.services.approval_flow import (
     user_can_act_on_record,
     user_can_act_on_step,
 )
+from api.services.bidgen import task_version
+from api.services.permissions import user_is_superuser
 from api.services.tenders.assets import tenders_output_dir
-from api.services.tenders.generate import generate_bid, generate_pair, generate_volume, volume_pair_status
+from api.services.tenders.generate import (
+    generate_bid,
+    generate_pair,
+    generate_volume,
+    volume_pair_status,
+)
+from api.services.tenders.generation_drafts import GenerationPlan, prepare_drafts
+from api.services.tenders.generation_materials import (
+    GenerationMaterials,
+    Media,
+    match_attachments,
+    prepare_materials,
+    word_binding_outline,
+    word_candidates,
+)
+from api.services.tenders.record_access import get_record_row as _get_row
+from api.services.tenders.record_policy import (
+    LOCKED_STATUSES as LOCKED_STATUSES,
+)
+from api.services.tenders.record_policy import (
+    STATUS_APPROVED,
+    STATUS_DRAFT,
+    STATUS_LOST,
+    STATUS_PENDING,
+    STATUS_PROCESSING,
+    STATUS_SUBMITTED,
+    STATUS_WON,
+    TASK_STATUSES,
+    source_of,
+    workflow_locked,
+)
+from api.services.tenders.record_policy import (
+    assert_owner_or_admin as _assert_owner_or_admin,
+)
 from api.services.tenders.schema import BidBrief, PlaceholderItem
 from common.errors import AppError, ErrorCode
 from common.times import to_epoch_ms
@@ -38,26 +72,6 @@ from db.models.user import User
 
 logger = logging.getLogger("api.tenders.records")
 
-STATUS_DRAFT = "draft"
-STATUS_PROCESSING = "processing"
-STATUS_PENDING = "pending"
-STATUS_APPROVED = "approved"
-STATUS_SUBMITTED = "submitted"
-STATUS_WON = "won"
-STATUS_LOST = "lost"
-TASK_STATUSES = frozenset(
-    {
-        STATUS_PROCESSING,
-        STATUS_PENDING,
-        STATUS_APPROVED,
-        STATUS_SUBMITTED,
-        STATUS_WON,
-        STATUS_LOST,
-    }
-)
-LOCKED_STATUSES = frozenset(
-    {STATUS_PENDING, STATUS_APPROVED, STATUS_SUBMITTED, STATUS_WON, STATUS_LOST}
-)
 APPROVAL_STEPS = tuple(str(item.get("name") or "") for item in default_steps())
 REVIEW_STEPS = tuple(str(item.get("name") or "") for item in review_steps(default_steps()))
 ACTION_SUBMIT = "submit"
@@ -84,15 +98,11 @@ def deadline_from_brief(brief: BidBrief | dict | None) -> str:
     return (raw or "").strip()[:16]
 
 
-def workflow_locked(status: str | None) -> bool:
-    return (status or STATUS_PROCESSING) in LOCKED_STATUSES
-
-
 def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _record_to_dict(
+def record_to_dict(
     row: TenderRecord,
     *,
     include_brief: bool = False,
@@ -153,7 +163,6 @@ def _record_to_dict(
             for volume in ('business','technical','full')
         }
     data.update(volume_pair_status(stored, business_ready=docx_ok, technical_ready=tech_ok))
-    from api.services.bidgen.task_bridge import source_of
     source = source_of(row)
     if source:
         data.update({"source": "bidgen", "sourceTaskId": source.get("taskId"),
@@ -166,6 +175,10 @@ def _record_to_dict(
     if extra:
         data.update(extra)
     return data
+
+
+# 旧调用仍可使用私有名称，跨模块调用统一使用公开入口。
+_record_to_dict = record_to_dict
 
 
 def require_format_confirm(brief: BidBrief) -> None:
@@ -257,13 +270,14 @@ def _output_exists(name: str | None) -> bool:
     return bool(n) and (tenders_output_dir() / n).is_file()
 
 
-async def _word_library_inputs(db, brief):
-    from api.services.tenders import library_kb as library
-    from api.services.tenders.company_materials import document_matches_company
-    from api.services.tenders.categories import item_volume
+async def _word_library_inputs(
+    db: AsyncSession,
+    brief: BidBrief,
+) -> tuple[list[dict], dict[str, Path]]:
+    """生成时核对 Word 来源快照。资料库尚未创建可以继续，权限和读取错误必须上抛。"""
     from api.services.cablepkg.word_materials import bind
-    from common.errors import AppError
-    import hashlib
+    from api.services.tenders import library_kb as library
+    from api.services.tenders.schema import WordMaterialBinding
 
     try:
         base = await library.read_library_base(db)
@@ -272,62 +286,14 @@ async def _word_library_inputs(db, brief):
             raise
         return [], {}
     documents = await library._list_docs(db, base.id)
-    by_id = {document.public_id: document for document in documents}
-    entries, sources = [], {}
-    for document in documents:
-        path = library._doc_file_path(document)
-        parent = by_id.get(document.parent_id)
-        if path is None or path.suffix.lower() not in {'.doc', '.docx'} or parent is None:
-            continue
-        actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-        eligible = document_matches_company(document, brief, key=library.key_from_tags(parent.tags))
-        eligible = eligible and (not document.content_hash or document.content_hash == actual_hash)
-        entries.append(dict(documentId=document.public_id, itemId=parent.public_id,
-                            title=parent.name, hash=actual_hash, eligible=eligible))
-        if eligible:
-            sources[document.public_id] = path
-    for index, item in enumerate(brief.outlineItems):
-        if not item.id:
-            item.id = 'section_' + hashlib.sha256((str(index) + item.title).encode()).hexdigest()[:20]
-    outline = [dict(item.model_dump(), volume=item_volume(kind=item.kind, title=item.title, key=item.id))
-               for item in brief.outlineItems]
-    from api.services.tenders.pdf_format import _word_format_file
-    from api.services.cablepkg.word_materials import _region, text
-    from docx import Document
-    original = _word_format_file(brief.invitationId)
-    if original is not None:
-        template = Document(original)
-        from api.services.cablepkg.word_materials import section_key, _toc
-        from api.services.tenders.schema import OutlineItem
-        from api.services.tenders.outline import classify_kind
-        from docx.oxml.ns import qn
-        represented = {section_key(item['rawTitle'] or item['title']) for item in outline}
-        source_keys = {section_key(entry['title']) for entry in entries if entry['eligible']}
-        for index, node in enumerate(template.element.body):
-            if node.tag != qn('w:p') or _toc(node):
-                continue
-            heading = text(node)
-            key = section_key(heading)
-            if (re.match(r'^\s*\d+[.．、]', heading) and len(heading) <= 255
-                    and key in source_keys and key not in represented):
-                ident = 'source_' + hashlib.sha256((brief.invitationId + str(index) + heading).encode()).hexdigest()[:20]
-                item = OutlineItem(id=ident, title=heading, rawTitle=heading, kind=classify_kind(heading), source='copy', tocEligible=False)
-                brief.outlineItems.append(item)
-                outline.append(dict(item.model_dump(), volume=item_volume(kind=item.kind, title=item.title, key=item.id)))
-                represented.add(key)
-        titles = [item['rawTitle'] or item['title'] for item in outline]
-        for item in outline:
-            if '承诺函' in item['title']:
-                try:
-                    _, members = _region(template, item['rawTitle'] or item['title'], titles)
-                    item['context'] = ''.join(text(node) for node in members)[:1000]
-                except ValueError:
-                    pass
+    entries, sources = word_candidates(brief, documents)
+    outline = word_binding_outline(brief, entries)
     bindings, review = bind(outline, entries, [b.model_dump() for b in brief.libraryBindings])
-    from api.services.tenders.schema import WordMaterialBinding
-    # Retain stale snapshots so retrying cannot silently adopt a changed source version.
+    # 保留过期快照，重试时不能静默采用已变更的资料版本。
     retained = {binding.targetId: binding for binding in brief.libraryBindings}
-    retained.update({binding['targetId']: WordMaterialBinding.model_validate(binding) for binding in bindings})
+    retained.update(
+        {binding["targetId"]: WordMaterialBinding.model_validate(binding) for binding in bindings}
+    )
     brief.libraryBindings = list(retained.values())
     brief.libraryBindingReview = review[:400]
     return bindings, sources
@@ -342,15 +308,19 @@ async def _generate_for_record(
     company_user: User | None = None,
     previous_bidder: dict | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
+    """演示只适用于未绑定公司的请求，指定公司时必须先授权并在其资料库范围内生成。"""
     from api.services.tenders.demo import build_demo_output, demo_enabled
 
     if demo_enabled() and not brief.bidderCompanyId:
         generated = await build_demo_output(brief)
         empty = {"matched": [], "missingFiles": [], "createdItems": []}
         return generated, empty
-    extra = {'material_owner_id': material_owner_id} if material_owner_id is not None else {}
+    extra = {"material_owner_id": material_owner_id} if material_owner_id is not None else {}
     if brief.bidderCompanyId:
-        from api.services.tenders.classic_company import authorize_company_bidder, validate_record_bidder
+        from api.services.tenders.classic_company import (
+            authorize_company_bidder,
+            validate_record_bidder,
+        )
         from api.services.tenders.library_scope import use_company_base
 
         if company_user is None:
@@ -363,192 +333,50 @@ async def _generate_for_record(
     return await _prepare_and_generate(db, brief, peer_ready=peer_ready, **extra)
 
 
-async def _prepare_scoring_drafts(db, brief, facts, *, client=None):
-    """Generate scoring prose while the record layer still owns the database session."""
-    from api.services.tenders.assets import load_invitation_text, tender_invitations_dir
-    from api.services.tenders.generation_parallel import ordered_generation
-    from docx import Document
-    from api.services.tenders.scoring_points import read_scoring_points, word_scoring_blocks
-    from api.services.tenders.pdf_format import _word_format_file
-    from api.services.models.runtime import build_llm_client
+def _apply_confirmed_quote(brief: BidBrief, owner_id: int | None) -> None:
+    """确认表只允许在原任务和原用户范围内复用，报价按原表金额列逐行相加。"""
+    from decimal import Decimal
 
-    invitation = load_invitation_text(brief.invitationId)
-    original = None
+    from api.services.bid_table_import import load_import
+
     try:
-        original = _word_format_file(brief.invitationId)
-    except Exception as exc:
-        logger.warning("评分项 format 模板定位失败：exception=%s", type(exc).__name__)
-    blocks = list(word_scoring_blocks(Document(str(original)))) if original and Path(original).is_file() else []
-    logger.info("scoring points input: text_chars=%d blocks=%d", len(invitation or ""), len(blocks))
-    notes: list[str] = []
-    points = read_scoring_points(invitation, blocks=blocks or None, notes=notes)
-    if not points:
-        fallback = tender_invitations_dir() / f"{(brief.invitationId or '').strip()}.docx"
-        if fallback.is_file():
-            fallback_blocks = list(word_scoring_blocks(Document(str(fallback))))
-            fallback_points = read_scoring_points(invitation, blocks=fallback_blocks or None, notes=notes)
-            if fallback_points:
-                points = fallback_points
-                logger.info("评分项来源=原始邀请书：path=%s blocks=%d", fallback, len(fallback_blocks))
-    logger.info("scoring points parsed: count=%d", len(points))
-    if not points:
-        logger.warning("记录层无评分项，跳过预生成")
-        return {}
-    if client is None:
-        client = await build_llm_client(db, "pro")
-    logger.info("scoring narrative client: %s", type(client).__name__)
-    from api.services.tenders.tender_facts import extract_tender_facts
-
-    detail = extract_tender_facts(invitation)
-    tender = detail.get("facts") or {}
-    fact_map = {}
-    for key, attr in (
-        ("招标范围", "bidContent"), ("质量标准", "quality"),
-        ("计划工期", "deliveryDays"), ("投标有效期", "bidValidityDays"),
-        ("投标保证金", "bidBondYuan"),
+        imported = load_import(brief.bidTableImportId)
+    except (ValueError, OSError) as exc:
+        raise AppError(
+            ErrorCode.VALIDATION, "已确认填报数据无法读取，请重新导入确认", status_code=422
+        ) from exc
+    if (
+        imported.get("owner") != owner_id
+        or not imported.get("confirmed")
+        or imported.get("invitationId") != brief.invitationId
     ):
-        value = getattr(brief, attr, None)
-        if value not in (None, "", 0, 0.0):
-            fact_map[key] = value
-    if "项目名称" not in fact_map:
-        match = re.search(r"项目名称\s*[：:]\s*([^\r\n；;，,]+)", invitation)
-        if match and match.group(1).strip():
-            fact_map["项目名称"] = match.group(1).strip()
-    if "项目名称" not in fact_map:
-        value = str(tender.get("项目名称") or "").strip()
-        if value:
-            fact_map["项目名称"] = value
-    for key in ("建设地点", "资金来源", "安全要求", "工程概况", "招标范围", "质量标准", "计划工期"):
-        value = str(tender.get(key) or "").strip()
-        if len(value) > 80:
-            value = re.split(r"[。；，,]", value, maxsplit=1)[0].strip()
-        if value and value not in {"无", "见招标文件", "/", "—"}:
-            fact_map.setdefault(key, value)
-    if not tender:
-        logger.warning("邀请书里没有可识别的项目信息：%s", detail.get("notes") or [])
-    from api.services.tenders.scoring_points import generate_scoring_narrative
-
-    async def generate(point):
-        body = await generate_scoring_narrative(
-            client, item=point.item, criterion=point.criterion, chapter=point.target_section,
-            facts=json.dumps(fact_map, ensure_ascii=False),
-            score=f"{point.item_score_min} / {point.item_score_max}",
-            instructions=(
-                "章节首项之前会统一承接项目事实；本项正文从评分细则的动宾要素和具体安排开始，"
-                "后续评分项不得重复项目事实前缀。全文四段、段间空行、180至420字。"
-                "禁止虚构人员姓名、证书编号、业绩数量、财务数字；未提供信息留空，不写无、待补充、待核实；评分项名在同一句不得重复两次以上。"
-            ),
+        raise AppError(
+            ErrorCode.VALIDATION, "Invalid confirmed table import for this task", status_code=422
         )
-        return point.item, body
-    results = await ordered_generation([lambda point=point: generate(point) for point in points],
-                                       stage="scoring_narrative", labels=[p.item for p in points])
-    drafted = {}
-    for item, body in results:
-        if item and body:
-            drafted[item] = body
-        elif item:
-            logger.warning("评分项正文为空：%s", item)
-    filled = len(drafted)
-    requested = len(points)
-    logger.info(
-        "scoring drafts: points=%d requested=%d filled=%d failed=%d",
-        len(points), requested, filled, requested - filled,
-    )
-    if requested and filled / requested < 0.8:
-        logger.warning("评分项正文生成不足，已按兜底模式输出，请核对")
-    return drafted
+
+    quotes = [row for row in imported["rows"] if row["kind"] == "quote"]
+    if not quotes:
+        return
+    total = sum((Decimal(row["values"][9]) for row in quotes), Decimal(0))
+    if brief.bidPriceYuan and abs(Decimal(str(brief.bidPriceYuan)) - total) > Decimal("0.01"):
+        raise AppError(
+            ErrorCode.VALIDATION,
+            "投标总价与已确认填报数据不一致，请核对价格或重新导入确认",
+            status_code=422,
+        )
+    brief.bidPriceYuan = float(total)
 
 
-async def _parallel_scoring_and_package(
-    db,
-    brief,
-    facts,
-    *,
-    reference_ids: list[str],
-):
-    """Run the independent business-scoring and technical-package batches.
-
-    ``AsyncSession`` carries mutable transaction state and cannot be shared by
-    concurrent tasks.  Production calls therefore allocate one session per
-    batch.  The brief copies keep model-side reads isolated until the ordered
-    results are reduced by the caller.
-    """
-    import asyncio
-
-    from db.session import AsyncSessionLocal
-    from api.services.tenders.technical_package import draft_package
-
-    scoring_brief = brief.model_copy(deep=True)
-    package_brief = brief.model_copy(deep=True)
-    if reference_ids:
-        package_brief.techPlanSourceIds = [*package_brief.techPlanSourceIds, *reference_ids]
-
-    async def scoring_job():
-        async with AsyncSessionLocal() as worker_db:
-            return await _prepare_scoring_drafts(worker_db, scoring_brief, facts)
-
-    async def package_job():
-        async with AsyncSessionLocal() as worker_db:
-            return await draft_package(worker_db, package_brief)
-
-    return await asyncio.gather(scoring_job(), package_job(), return_exceptions=True)
-
-
-async def _prepare_other_pledges(db, brief, existing_titles, *, client=None):
-    from api.services.tenders.generation_parallel import ordered_generation
-    from api.services.models.runtime import build_llm_client
-    if client is None:
-        client = await build_llm_client(db, "pro")
-    prompt = (
-        '角色：投标人。任务：为“（十）投标人认为需要提交的其他承诺”写8至10条承诺，总字数1000至1600。'
-        '只能写“我方承诺”“我方将”“我方保证”表态句，每条100至180字、独立成段，不用分号串多个主题。'
-        '严禁人名、证书编号、业绩项目名称与数量、财务数字、人员编制具体数；严禁出现无、暂无、待补充。'
-        '不要复述项目名或招标范围全文，最多提及项目名称一次。已提交主题不得重复：企业信誉、扬尘防治、廉政、项目经理无在建、反商业贿赂、履约情况、招标活动、其他承诺。'
-        '已有承诺子节：' + '、'.join(existing_titles)
-    )
-    raw = await client.complete([{"role": "user", "content": prompt}], mode="pro")
-    text = str(raw or "").strip()
-    return [part.strip() for part in re.split(r"\n\s*\n|\n", text) if part.strip()]
-
-
-async def _prepare_and_generate(
-    db: AsyncSession,
-    brief: BidBrief,
-    *,
-    peer_ready: bool = False,
-    material_owner_id: int | None = None,
-    workbench_attachments: dict[str, list[Path]] | None = None,
-    saved_chapters_only: bool = False,
-) -> tuple[dict[str, object], dict[str, object]]:
-    """跑生成管道，返回 (generated, attachment_match)。会就地补全 brief 的槽位字段。"""
-    import time
-
-    from api.services.tenders.extract import merge_performance_lines
-    from api.services.tenders.library_kb import (
-        catalog_placeholders,
-        count_uncached_performance_files,
-        filter_legal_id_attachments,
-        filter_performance_attachments,
-        group_performance_attachments,
-        legal_persons_from_library,
-        library_facts,
-        list_library_items,
-        performance_from_library,
-        resolve_attachments,
-    )
-    from api.services.tenders.placeholders import CRITICAL_SLOT_KEYS, collect_slots, this_bid_keys
-
-    t0 = time.perf_counter()
-    source_tech_ids = {item.id for item in brief.outlineItems if item.kind in {'tech_plan', 'tech_chapter'} and not item.skipped}
+async def _prepare_brief(db: AsyncSession, brief: BidBrief, owner_id: int | None) -> list[str]:
+    """先校验报价来源和业绩主体，再按邀请书补全要求，最后校验本次表单。"""
+    from api.services.tenders.company_materials import library_bidder_name, scope_performance_lines
+    from api.services.tenders.outline import classify_kind
     from api.services.tenders.quote import validate_quote_source
     from api.services.tenders.requirement_bid import prepare_requirements_bid
 
-    from api.services.tenders.company_materials import library_bidder_name
     if not brief.bidderName.strip():
         brief.bidderName = await library_bidder_name(db)
     quote_notes = validate_quote_source(brief)
-    from api.services.tenders.company_materials import scope_performance_lines
-
     brief.performanceLines, perf_notes = scope_performance_lines(brief)
     quote_notes.extend(perf_notes)
     requirement_notes = prepare_requirements_bid(brief)
@@ -560,287 +388,60 @@ async def _prepare_and_generate(
     if issues:
         raise AppError(
             ErrorCode.VALIDATION,
-            ('清单与本次标书不匹配，未采用。' if brief.quoteMatchStatus == 'unmatched' else '')
-            + "请先完善：" + "、".join(issues),
+            ("清单与本次标书不匹配，未采用。" if brief.quoteMatchStatus == "unmatched" else "")
+            + "请先完善："
+            + "、".join(issues),
             status_code=422,
         )
     require_format_confirm(brief)
-
     if brief.bidTableImportId:
-        from api.services.bid_table_import import load_import
-        try:
-            imported = load_import(brief.bidTableImportId)
-        except (ValueError, OSError) as exc:
-            raise AppError(ErrorCode.VALIDATION, '已确认填报数据无法读取，请重新导入确认', status_code=422) from exc
-        if imported.get('owner') != material_owner_id or not imported.get('confirmed') or imported.get('invitationId') != brief.invitationId:
-            raise AppError(ErrorCode.VALIDATION, 'Invalid confirmed table import for this task', status_code=422)
-        from decimal import Decimal
-        imported_quotes = [r for r in imported['rows'] if r['kind'] == 'quote']
-        if imported_quotes:
-            total = sum((Decimal(r['values'][9]) for r in imported_quotes), Decimal(0))
-            if brief.bidPriceYuan and abs(Decimal(str(brief.bidPriceYuan)) - total) > Decimal('0.01'):
-                raise AppError(ErrorCode.VALIDATION, '投标总价与已确认填报数据不一致，请核对价格或重新导入确认', status_code=422)
-            brief.bidPriceYuan = float(total)
+        _apply_confirmed_quote(brief, owner_id)
 
-    from api.services.tenders.outline import classify_kind
     for item in brief.outlineItems:
         corrected = classify_kind(item.rawTitle or item.title)
-        if item.draftStatus not in {'manual', 'edited'} and (item.kind == 'unknown' or '投标人基本情况表' in item.title):
+        if item.draftStatus in {"manual", "edited"}:
+            continue
+        if item.kind == "unknown" or "投标人基本情况表" in item.title:
             item.kind = corrected
-    catalog = await catalog_placeholders(db)
-    word_bindings, word_sources = await _word_library_inputs(db, brief)
-    from api.services.tenders.material_intents import recognize_material_demands
+    return [*quote_notes, *requirement_notes]
 
-    material_intent_notes = await recognize_material_demands(brief,catalog=catalog,db=db)
-    t_catalog = time.perf_counter()
-    lib_perf = await performance_from_library(db, extract_missing=False, bidder_name=brief.bidderName)
-    pending_perf = await count_uncached_performance_files(db)
-    if lib_perf:
-        brief.performanceLines = merge_performance_lines(
-            brief.performanceLines,
-            lib_perf,
-            requirement=brief.performanceRequirement,
-            preserve_flags=True,
-        )
-    from api.services.tenders.performance import pad_performance_placeholders
 
-    brief.performanceLines = pad_performance_placeholders(
-        brief.performanceLines,
-        brief.performanceRequirement,
-    )
-    has_agent = bool(brief.authEnabled)
-    from api.services.tenders.requirement_bid import invitation_text
+def _missing_for_volume(materials: GenerationMaterials, plan: GenerationPlan) -> list[str]:
+    """关键项即使未显式勾选也要核对。单卷只提示本卷缺项。"""
+    from api.services.tenders.categories import slot_volume
+    from api.services.tenders.placeholders import CRITICAL_SLOT_KEYS
 
-    required_keys, include_keys = this_bid_keys(
-        extra=brief.extraPlaceholders,
-        catalog=catalog,
-        required_keys=brief.requiredSlotKeys,
-        include_keys=brief.includeSlotKeys,
-        has_agent=has_agent,
-        outline_items=brief.outlineItems,
-        requirements=brief.bidRequirements,
-        source_text=invitation_text(brief),
-        invitation_id=brief.invitationId,
-        material_demands=brief.materialDemands,
-    )
-    brief.requiredSlotKeys = required_keys
-    brief.includeSlotKeys = include_keys
-    slots = collect_slots(brief.extraPlaceholders, catalog=catalog, include_keys=include_keys,
-                          outline_items=brief.outlineItems)
-    media = await resolve_attachments(db, slots)
-    from api.services.tenders.slots import attach_invitation_drawings
+    critical = [slot.key for slot in materials.slots if slot.key in CRITICAL_SLOT_KEYS]
+    checked = list(dict.fromkeys([*materials.required_keys, *critical]))
+    missing = _missing_required_titles(checked, materials.slots, materials.media)
+    if plan.both or plan.volume == "full":
+        return missing
+    titles = {item.title or item.key: item.key for item in materials.slots}
+    return [
+        title for title in missing if slot_volume(titles.get(title) or title, title) == plan.volume
+    ]
 
-    media = attach_invitation_drawings(media, brief.invitationId)
-    from api.services.tenders.company_materials import scoped_library_media
-    media, company_file_ids, company_person_keys, company_notes = await scoped_library_media(db, brief, media)
-    material_notes, reference_ids = [], []
-    if any(c.enabled for c in brief.materialSelections.values()):
-        from api.services.tenders.material_store import generation_inputs
 
-        if material_owner_id is None:
-            raise AppError(ErrorCode.VALIDATION, '新资料缺少所属用户，无法参与生成', status_code=422)
-        slots, media, material_notes, reference_ids = generation_inputs(
-            material_owner_id, brief, slots, media)
-    from api.services.tenders.performance import bid_performance_lines
-
-    if "perf" in media:
-        selected = bid_performance_lines(brief.performanceLines)
-        grouped = await group_performance_attachments(db, media["perf"], selected)
-        media["perf"] = await filter_performance_attachments(db, media["perf"], selected)
-        if not media["perf"]:
-            media.pop("perf", None)
-        for name_key, files in grouped.items():
-            if files:
-                media[f"perf:{name_key}"] = files
-    persons = await legal_persons_from_library(db, extract_missing=False)
-    all_persons = persons
-    # These IDs describe company-scoped documents, not the stale person choice.
-    # Legal representative is an explicit person choice, independent of the
-    # bidder company. Company scoping remains enforced for corporate materials;
-    # the selected person's ID scans are filtered by person key below.
-    persons = list(all_persons)
-    logging.getLogger(__name__).info('legal rebind candidates before=%s after=%s company_person_keys=%s picked=%s',
-        [{'key':p.get('key'),'name':p.get('name')} for p in all_persons],
-        [{'key':p.get('key'),'name':p.get('name')} for p in persons],sorted(str(k) for k in company_person_keys),brief.legalPersonKey)
-    picked = (brief.legalPersonKey or "").strip()
-    known = {str(p.get('key') or '').strip() for p in persons}
-    number = (brief.legalPersonIdNo or '').strip().upper()
-    selected = None
-    if picked not in known:
-        if not number:
-            logging.getLogger(__name__).warning(
-                'legal selection missing idNo picked=%s persons=%s reason=%s',
-                picked, [{'key':p.get('key'), 'name':p.get('name'),
-                          'hasIdNo':bool(p.get('idNo'))} for p in persons],
-                'stale_key' if persons else 'no_company_persons')
-        candidates = []
-        if number:
-            candidates = [p for p in persons if str(p.get('idNo') or '').strip().upper()==number]
-        if not candidates:
-            name = ''.join((brief.legalPersonName or '').split())
-            if name:
-                candidates = [p for p in persons if ''.join(str(p.get('name') or '').split())==name]
-        if len(candidates)==1:
-            selected=candidates[0]
-        elif len(persons)==1:
-            selected=persons[0]
-        if selected is not None:
-            picked=str(selected.get('key') or '').strip()
-            brief.legalPersonKey=picked
-            for field, attr in [('name','legalPersonName'), ('gender','legalPersonGender'),
-                                ('age','legalPersonAge'), ('idNo','legalPersonIdNo')]:
-                setattr(brief,attr,str(selected.get(field) or ''))
-    if len(persons)>1 and not picked:
-        raise AppError(ErrorCode.VALIDATION,
-                       '资料库有多位法定代表人，请先选择本标使用的人',status_code=422)
-    if picked:
-        known = {str(item.get("key") or "") for item in persons}
-        if picked not in known:
-            raise AppError(
-                ErrorCode.VALIDATION,
-                "所选法定代表人不在资料库，请重新选择",
-                status_code=422,
-            )
-        if "id_legal" in media:
-            media["id_legal"] = await filter_legal_id_attachments(db, media["id_legal"], picked)
-            if not media["id_legal"]:
-                media.pop("id_legal", None)
-    if workbench_attachments:
-        media.update(workbench_attachments)
-    checked_keys = list(dict.fromkeys([
-        *required_keys, *(slot.key for slot in slots if slot.key in CRITICAL_SLOT_KEYS),
-    ]))
-    missing = _missing_required_titles(checked_keys, slots, media)
-    vol = generate_volume(brief)
-    both = bool(brief.generateBoth)
-    if vol in {"business", "technical"} and not both:
-        from api.services.tenders.categories import slot_volume
-
-        keep = []
-        titles = {item.title or item.key: item.key for item in slots}
-        for title in missing:
-            key = titles.get(title) or title
-            if slot_volume(key, title) == vol:
-                keep.append(title)
-        missing = keep
-    t_prep = time.perf_counter()
-    facts = [f for f in await library_facts(db) if f.get("fileId") in company_file_ids and f.get("fileId") not in word_sources]
-    draft_notes: list[str] = []
-    scoring_drafts = {}
-    other_pledges = []
-    technical_package_active = False
-    wants_scoring = both or vol in {"business", "full"}
-    wants_package = not saved_chapters_only and (both or vol in {"technical", "full"})
-    parallel_results = None
-    if wants_scoring and wants_package and db is not None:
-        logger.info("pre-generation parallel: scoring_narrative + technical_package")
-        parallel_results = await _parallel_scoring_and_package(
-            db, brief, facts, reference_ids=reference_ids
-        )
-    if wants_scoring:
-        logger.info("scoring draft pre-generation: vol=%s both=%s", vol, both)
-        scoring_failure = None
-        if parallel_results is not None:
-            scoring_result = parallel_results[0]
-            if isinstance(scoring_result, BaseException):
-                scoring_failure = scoring_result
-            else:
-                scoring_drafts = scoring_result or {}
-        else:
-            try:
-                scoring_drafts = await _prepare_scoring_drafts(db, brief, facts)
-            except Exception as exc:  # model failure leaves downstream fallback intact
-                scoring_failure = exc
-        if scoring_failure is not None:
-            logger.warning("评分叙述预生成异常类型：%s", type(scoring_failure).__name__, exc_info=True)
-            draft_notes.append(f"评分叙述预生成失败，已走降级：{scoring_failure}")
-        logger.info("scoring drafts stored: count=%d", len(scoring_drafts))
-        existing_titles = [item.title for item in brief.outlineItems if "承诺" in (item.title or "")]
-        pledge_started = time.perf_counter()
-        try:
-            other_pledges = await _prepare_other_pledges(db, brief, existing_titles)
-            logger.info("other pledges generated: count=%d", len(other_pledges))
-        except Exception as exc:
-            logger.warning("其他承诺模型生成异常类型：%s", type(exc).__name__, exc_info=True)
-        finally:
-            logger.info("perf stage=other pledges seconds=%.3f", time.perf_counter() - pledge_started)
-    if wants_package:
-        from api.services.tenders.technical_package import draft_package
-
-        if parallel_results is not None:
-            package_result = parallel_results[1]
-            if isinstance(package_result, BaseException):
-                raise package_result
-            package, package_notes = package_result
-        else:
-            package_brief = brief.model_copy(deep=True) if reference_ids else brief
-            if reference_ids:
-                package_brief.techPlanSourceIds = [*brief.techPlanSourceIds, *reference_ids]
-            package, package_notes = await draft_package(db, package_brief)
-        if package:
-            brief.technicalPackage = package
-            draft_notes.extend(package_notes)
-            technical_package_active = True
-    needs_tech_body = any(
-        not item.skipped and item.id in source_tech_ids and item.kind in {'tech_plan', 'tech_chapter'}
-        and (item.draftStatus or '').lower() not in {'manual', 'edited'}
-        and (not (item.draftBody or '').strip() or '未完整生成' in (item.draftBody or ''))
-        for item in brief.outlineItems
-    )
-    if brief.techPlanSourceIds and not technical_package_active and not (brief.autoDraftTechPlan
-                                        and (both or vol in {'technical', 'full'})):
-        from api.services.tenders.gen_tech_plan import _user_sources
-
-        _user_sources(brief.techPlanSourceIds, brief=brief, notes=draft_notes)
-        draft_notes.append('本次未启用技术方案自动起草，上传技术资料未送入模型')
-    if not saved_chapters_only and not technical_package_active and (
-        needs_tech_body or (brief.autoDraftTechPlan and (both or vol in {"technical", "full"}))
-    ):
-        from api.services.tenders.gen_tech_plan import draft_technical_plan
-
-        draft_brief = brief.model_copy(deep=True) if reference_ids else brief
-        if reference_ids:
-            draft_brief.techPlanSourceIds = [*brief.techPlanSourceIds, *reference_ids]
-        prepared, draft_notes = await draft_technical_plan(db, draft_brief)
-        brief.outlineItems = prepared.outlineItems
-        brief.deviationLines = prepared.deviationLines
-        brief.techScorecard = prepared.techScorecard
-    if getattr(brief, "autoDraftBizResp", False) and (both or vol in {"business", "full"}):
-        from api.services.tenders.gen_biz_resp import draft_business_response
-
-        prepared, biz_notes = await draft_business_response(
-            db,
-            brief,
-            library_facts=facts,
-            kb_ids=getattr(brief, "bizRespKbIds", []),
-        )
-        brief.outlineItems = prepared.outlineItems
-        brief.bizDeviationLines = prepared.bizDeviationLines
-        brief.bizDevHeaders = prepared.bizDevHeaders
-        draft_notes.extend(biz_notes)
-    media = {key: [path for path in files if Path(path).suffix.lower() not in {'.doc', '.docx'}]
-             for key, files in media.items()}
-    catalog_facts = list(facts)
-    if scoring_drafts:
-        catalog_facts.append({"_scoring_drafts": scoring_drafts})
-    if other_pledges:
-        catalog_facts.append({"_other_pledges": other_pledges})
-    gen_kw = dict(catalog_slots=slots, catalog_media=media, catalog_facts=catalog_facts)
-    if word_bindings:
-        gen_kw.update(word_bindings=word_bindings, word_sources=word_sources)
-    if both:
-        generated = generate_pair(brief, **gen_kw)
-    else:
-        generated = generate_bid(brief, **gen_kw)
-    t_docx = time.perf_counter()
+def _generation_warnings(
+    brief: BidBrief,
+    plan: GenerationPlan,
+    materials: GenerationMaterials,
+    media: Media,
+    *,
+    missing: list[str],
+    notes: list[str],
+) -> list[str]:
+    """依次输出绑定、准备、渲染和按卷检查提示，重复项保留首次出现的位置。"""
     from api.services.tenders.categories import business_soft_issues, technical_soft_issues
 
-    word_binding_notes = ['Word 资料绑定待确认：' + str(item.get('targetId') or '') + '；' + item['reason']
-                          for item in brief.libraryBindingReview if item.get('status') == 'needs_review']
-    warnings = list(dict.fromkeys([
-        *word_binding_notes, *quote_notes, *requirement_notes, *company_notes, *material_notes, *material_intent_notes, *draft_notes, *(generated.get("warnings") or []),
-    ]))
-    if pending_perf and vol != "technical":
+    binding_notes = [
+        "Word 资料绑定待确认：" + str(item.get("targetId") or "") + "；" + item["reason"]
+        for item in brief.libraryBindingReview
+        if item.get("status") == "needs_review"
+    ]
+    warnings = list(dict.fromkeys([*binding_notes, *notes]))
+    pending_perf = materials.pending_performance
+    if pending_perf and plan.volume != "technical":
         warnings.append(
             f"类似业绩有 {pending_perf} 个合同/发票尚未抽出摘要，本次未做 OCR（避免拖慢生成）。"
             "可在资料库重新上传或稍后补抽后再生成。"
@@ -849,68 +450,148 @@ async def _prepare_and_generate(
         if note not in warnings:
             warnings.append(note)
     for note in technical_soft_issues(
-        brief, slots=slots, media=media, required_keys=required_keys
+        brief, slots=materials.slots, media=media, required_keys=materials.required_keys
     ):
-        text = str(note)
-        if not both and vol == "business" and text.startswith("技术标"):
+        if not plan.technical and str(note).startswith("技术标"):
             continue
-        if not both and vol == "technical" and text.startswith("商务标"):
+        if not plan.business and str(note).startswith("商务标"):
             continue
         if note not in warnings:
             warnings.append(note)
-    if getattr(brief, "autoDraftBizResp", False) and (both or vol in {"business", "full"}):
+    if brief.autoDraftBizResp and plan.business:
         for note in business_soft_issues(brief):
             if note not in warnings:
                 warnings.append(note)
-    library_items = [
-        {
-            "key": item.key,
-            "title": item.title,
-            "hint": item.hint,
-            "fileCount": len(media.get(item.key) or []),
-            "files": [],
-        }
-        for item in collect_slots(catalog=catalog)
-    ]
-    from api.services.tenders.match import attachment_match_notes, build_attachment_match
+    return warnings
 
-    attachment_match = build_attachment_match(
-        library_items or await list_library_items(db),
-        required_keys=required_keys,
-        include_keys=include_keys,
+
+def _generated_volume_status(plan: GenerationPlan, generated: dict, peer_ready: bool) -> dict:
+    """两卷一起重生成时必须使用本次结果。单卷重生成可以沿用另一卷的已有文件。"""
+    business_ready = bool(generated.get("docxFile"))
+    technical_ready = bool(generated.get("techDocxFile"))
+    if not plan.both and peer_ready:
+        business_ready = business_ready or plan.volume == "technical"
+        technical_ready = technical_ready or plan.volume == "business"
+    return volume_pair_status(
+        "business" if plan.both else plan.volume,
+        business_ready=business_ready,
+        technical_ready=technical_ready,
     )
-    from api.services.cablepkg.word_materials import reconcile_match
-    attachment_match = reconcile_match(attachment_match, generated.get('wordMaterialOutcomes') or [], word_bindings)
+
+
+def _remove_resolved_warnings(warnings: list[str], outcomes: list[dict]) -> list[str]:
+    """仅核销已复制或填好的 Word 章节，绑定失败的缺件提示仍需保留。"""
+    from api.services.cablepkg.word_materials import section_key
+
+    placed = {
+        section_key(row["targetTitle"]) for row in outcomes if row["status"] in {"copied", "filled"}
+    }
+    remaining = []
+    for warning in warnings:
+        if isinstance(warning, str) and warning.startswith("资料库缺少"):
+            title = warning.removeprefix("资料库缺少").split("，请")[0]
+            if section_key(title) in placed:
+                continue
+        remaining.append(warning)
+    return remaining
+
+
+async def prepare_and_generate(
+    db: AsyncSession,
+    brief: BidBrief,
+    *,
+    peer_ready: bool = False,
+    material_owner_id: int | None = None,
+    workbench_attachments: dict[str, list[Path]] | None = None,
+    saved_chapters_only: bool = False,
+    confirmed_batch=None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """就地补全表单并返回生成结果和附件匹配报告。此处不保存记录或改变审批状态。"""
+    # 融合批次已有确认后的模板和资料，不允许再次从普通资料库选取。
+    if confirmed_batch is not None:
+        from starlette.concurrency import run_in_threadpool
+
+        require_format_confirm(brief)
+        return await run_in_threadpool(confirmed_batch.assemble, brief, material_owner_id)
+
+    from api.services.tenders.expiry_check import generation_expiry_warnings
+    from api.services.tenders.library_kb import catalog_placeholders
+    from api.services.tenders.match import attachment_match_notes
+    from api.services.tenders.material_intents import recognize_material_demands
+
+    t0 = time.perf_counter()
+    # 需求补全和 Word 绑定都可能增加章节，补写时只认原始技术章节。
+    source_tech_ids = {
+        item.id
+        for item in brief.outlineItems
+        if item.kind in {"tech_plan", "tech_chapter"} and not item.skipped
+    }
+    brief_notes = await _prepare_brief(db, brief, material_owner_id)
+    catalog = await catalog_placeholders(db)
+    word_bindings, word_sources = await _word_library_inputs(db, brief)
+    intent_notes = await recognize_material_demands(brief, catalog=catalog, db=db)
+    t_catalog = time.perf_counter()
+
+    materials = await prepare_materials(
+        db,
+        brief,
+        catalog,
+        material_owner_id=material_owner_id,
+        workbench_attachments=workbench_attachments,
+    )
+    plan = GenerationPlan(
+        volume=generate_volume(brief),
+        both=bool(brief.generateBoth),
+        saved_chapters_only=saved_chapters_only,
+    )
+    missing = _missing_for_volume(materials, plan)
+    t_prep = time.perf_counter()
+
+    drafts = await prepare_drafts(
+        db,
+        brief,
+        plan,
+        facts=await materials.scoped_facts(db, word_sources),
+        reference_ids=materials.reference_ids,
+        source_tech_ids=source_tech_ids,
+    )
+    media = materials.scan_media()
+    gen_kw = dict(
+        catalog_slots=materials.slots, catalog_media=media, catalog_facts=drafts.catalog_facts
+    )
+    if word_bindings:
+        gen_kw.update(word_bindings=word_bindings, word_sources=word_sources)
+    if plan.both:
+        generated = generate_pair(brief, **gen_kw)
+    else:
+        generated = generate_bid(brief, **gen_kw)
+    t_docx = time.perf_counter()
+
+    notes = [*brief_notes, *materials.notes, *intent_notes, *drafts.notes]
+    notes.extend(generated.get("warnings") or [])
+    warnings = _generation_warnings(brief, plan, materials, media, missing=missing, notes=notes)
+    outcomes = generated.get("wordMaterialOutcomes") or []
+    attachment_match = await match_attachments(db, materials, media, outcomes, word_bindings)
     for note in attachment_match_notes(attachment_match):
         if note not in warnings:
             warnings.append(note)
     elapsed = time.perf_counter() - t0
     warnings.append(
         f"生成耗时约 {elapsed:.1f}s"
-        f"（资料 {t_catalog - t0:.1f}s / 准备 {t_prep - t_catalog:.1f}s / Word {t_docx - t_prep:.1f}s）"
+        f"（资料 {t_catalog - t0:.1f}s / 准备 {t_prep - t_catalog:.1f}s"
+        f" / Word {t_docx - t_prep:.1f}s）"
     )
-    if both:
-        biz_ready = bool(generated.get("docxFile"))
-        tech_ready = bool(generated.get("techDocxFile"))
-        status_vol = "business"
-    else:
-        biz_ready = bool(generated.get("docxFile")) or (vol == "technical" and peer_ready)
-        tech_ready = bool(generated.get("techDocxFile")) or (vol == "business" and peer_ready)
-        status_vol = vol
-    status = volume_pair_status(status_vol, business_ready=biz_ready, technical_ready=tech_ready)
+    status = _generated_volume_status(plan, generated, peer_ready)
     generated.update(status)
     note = str(status.get("otherVolumeNote") or "")
     if note and note not in warnings:
         warnings.append(note)
-    from api.services.tenders.expiry_check import generation_expiry_warnings
     warnings.extend(await generation_expiry_warnings(db, attachment_match, media))
-    from api.services.cablepkg.word_materials import section_key
-    placed_word_titles = {section_key(row['targetTitle']) for row in generated.get('wordMaterialOutcomes', []) if row['status'] in {'copied', 'filled'}}
-    warnings = [warning for warning in warnings if not (isinstance(warning, str)
-                and warning.startswith('资料库缺少') and section_key(warning.removeprefix('资料库缺少').split('，请')[0]) in placed_word_titles)]
-    generated["warnings"] = warnings
-    attachment_match['wordMaterials'] = generated.get('wordMaterialOutcomes') or []
+    generated["warnings"] = _remove_resolved_warnings(warnings, outcomes)
     return generated, attachment_match
+
+
+_prepare_and_generate = prepare_and_generate
 
 
 def _apply_generated_files(row: TenderRecord, brief: BidBrief, generated: dict[str, object]) -> None:
@@ -964,11 +645,11 @@ async def create_record_from_generate(
     user_id: int,
     username: str,
 ) -> dict[str, object]:
-    from api.services.tenders.gen_tech_plan import _source_file_limit
+    from api.services.tenders.technical_sources import source_file_limit
     from common.config import get_settings
 
     try:
-        _source_file_limit(get_settings(), strict=True)
+        source_file_limit(get_settings(), strict=True)
         return await _create_record_from_generate(db, brief, user_id=user_id, username=username)
     except (AttributeError, TypeError) as exc:
         import logging
@@ -1123,7 +804,7 @@ async def list_records(
         stmt = stmt.where(TenderRecord.id.in_(record_ids))
     if pending_for is not None:
         rows = (await db.execute(stmt.limit(500))).scalars().all()
-        if not getattr(pending_for, "is_superuser", False):
+        if not user_is_superuser(pending_for):
             rows = [
                 row
                 for row in rows
@@ -1195,33 +876,8 @@ async def get_record(db: AsyncSession, public_id: str) -> dict[str, object]:
     return _record_to_dict(row, include_brief=True, extra=extra)
 
 
-async def _get_row(db: AsyncSession, public_id: str) -> TenderRecord:
-    pid = (public_id or "").strip()
-    if not pid:
-        raise AppError(ErrorCode.BAD_REQUEST, "missing record id", status_code=400)
-    row = (
-        await db.execute(select(TenderRecord).where(TenderRecord.public_id == pid))
-    ).scalar_one_or_none()
-    if row is None:
-        raise AppError(ErrorCode.NOT_FOUND, "tender record not found", status_code=404)
-    from api.services.bidgen.task_bridge import source_of, find_record
-    if source_of(row):
-        row = await find_record(db, pid, lock=True)
-        if row is None:
-            raise AppError(ErrorCode.NOT_FOUND, "tender record not found", status_code=404)
-    return row
-
-
-def _assert_owner_or_admin(row: TenderRecord, user: User, *, admin: bool) -> None:
-    if admin:
-        return
-    if int(row.user_id) != int(user.id):
-        raise AppError(ErrorCode.FORBIDDEN, "只能操作本人的投标任务", status_code=403)
-
-
 def _purge_record_files(row: TenderRecord) -> list[str]:
-    from api.services.bidgen.task_bridge import purge_snapshot
-    purge_snapshot(row, remove_source=True)
+    task_version.purge_snapshot(row, remove_source=True)
     removed: list[str] = []
     for name in (row.docx_file, getattr(row, "tech_docx_file", None), row.pdf_file):
         if name:
@@ -1307,7 +963,6 @@ async def regenerate_from_record(
     _assert_owner_or_admin(row, user, admin=admin)
     if workflow_locked(row.status):
         raise AppError(ErrorCode.VALIDATION, "当前状态不可重新生成，请先驳回或解锁", status_code=422)
-    from api.services.bidgen.task_bridge import source_of
     if source_of(row):
         raise AppError(ErrorCode.VALIDATION, "请从新版标书编制页面重新生成该任务", status_code=422)
     if brief is None:
@@ -1402,9 +1057,7 @@ async def submit_for_approval(
     _assert_owner_or_admin(row, user, admin=admin)
     if (row.status or STATUS_PROCESSING) != STATUS_PROCESSING:
         raise AppError(ErrorCode.VALIDATION, "只有编制中的任务可以提交审批", status_code=422)
-    from api.services.bidgen.task_bridge import require_confirmation, check_evidence
-    require_confirmation(row)
-    check_evidence(row)
+    task_version.validate_for_approval(row)
     biz_ok = bool((row.docx_file or "").strip()) and (tenders_output_dir() / row.docx_file).is_file()
     tech_name = (getattr(row, "tech_docx_file", None) or "").strip()
     tech_ok = bool(tech_name) and (tenders_output_dir() / tech_name).is_file()
@@ -1458,9 +1111,7 @@ async def decide_approval(
     if passed:
         new_status, new_step = next_step_on_pass(row.current_step, steps)
         if new_status == STATUS_APPROVED:
-            from api.services.bidgen.task_bridge import check_evidence, require_confirmation
-            require_confirmation(row)
-            check_evidence(row, final=True)
+            task_version.validate_for_approval(row, final=True)
         row.status = new_status
         row.current_step = new_step
         if new_status == STATUS_APPROVED:
@@ -1476,11 +1127,7 @@ async def decide_approval(
         )
     else:
         row.status = STATUS_PROCESSING
-        from api.services.bidgen.task_bridge import source_of
-        if source_of(row):
-            brief = dict(row.brief_json)
-            brief["bidgen"] = {k: v for k, v in source_of(row).items() if k != "confirmedAt"}
-            row.brief_json = brief
+        task_version.revoke_confirmation(row)
         row.current_step = KEY_SUBMIT
         row.decided_at = now
         await _add_log(
@@ -1512,9 +1159,7 @@ async def mark_result(
     _assert_owner_or_admin(row, user, admin=admin)
     current = row.status or STATUS_PROCESSING
     if target in {STATUS_SUBMITTED, STATUS_WON}:
-        from api.services.bidgen.task_bridge import check_evidence, require_confirmation
-        require_confirmation(row)
-        check_evidence(row, final=True)
+        task_version.validate_for_approval(row, final=True)
     if target == STATUS_SUBMITTED and current != STATUS_APPROVED:
         raise AppError(ErrorCode.VALIDATION, "审批通过后才能标记已提交", status_code=422)
     if target in {STATUS_WON, STATUS_LOST} and current not in {STATUS_APPROVED, STATUS_SUBMITTED}:

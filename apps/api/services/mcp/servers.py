@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from sqlalchemy import select
@@ -14,6 +14,7 @@ from api.services.mcp.client import McpClient, McpToolDef
 from common.errors import AppError, ErrorCode
 from common.logging import get_logger
 from db.models.mcp import McpServer, McpTool
+from db.session import release_read_connection
 
 logger = get_logger(__name__)
 
@@ -387,90 +388,79 @@ async def _replace_tools(
             await db.delete(row)
 
 
-async def refresh_tools(db: AsyncSession, *, public_id: str) -> dict[str, Any]:
+def _connection_settings(server: McpServer) -> tuple[Any, ...]:
+    """仅在内存中比对探测前后的连接配置，避免将旧服务的工具写入新配置。"""
+    return server.transport, server.url, server.command, server.args, server.env, server.headers
+
+
+async def _record_probe_error(
+    db: AsyncSession, server_id: int, settings: tuple[Any, ...], message: str
+) -> None:
+    """撤销本次缓存替换，再用新事务记录失败。回滚后 ORM 属性会过期，只使用已保存的 ID。"""
+    try:
+        await db.rollback()
+        current = await db.get(McpServer, server_id, with_for_update=True, populate_existing=True)
+        if current is None or _connection_settings(current) != settings:
+            await db.rollback()
+            return
+        current.last_error = message[:2000]
+        current.last_checked_at = datetime.now(UTC)
+        await db.commit()
+    except Exception:
+        # 数据库不可用时保留原始失败，剩余事务由请求会话负责清理。
+        logger.exception("mcp probe error persistence failed server=%s", server_id)
+
+
+async def _refresh_tool_cache(
+    db: AsyncSession, public_id: str
+) -> tuple[dict[str, Any], list[McpToolDef]]:
+    """健康检查和手动刷新共用事务边界。远端等待期间不持有行锁。"""
     server = await get_by_public_id(db, public_id)
-    env_keys = sorted((server.env or {}).keys()) if isinstance(server.env, dict) else []
-    has_conn = any("connection" in k.lower() for k in env_keys)
-    logger.warning(
-        "mcp refresh start id=%s transport=%s command=%s args=%s envKeys=%s hasConnString=%s",
-        public_id,
-        server.transport,
-        server.command,
-        server.args,
-        env_keys,
-        has_conn,
-    )
-    if server.transport == "stdio" and not has_conn:
-        logger.warning(
-            "mcp refresh: env 中未见 CONNECTION 类变量，进程可能秒退或无法工作"
-        )
+    server_id = server.id
+    settings = _connection_settings(server)
     client = _build_client(server)
+    await release_read_connection(db)
     try:
         tools = await client.list_tools()
+        # 串行化同一服务的并发刷新。先加锁再查询现有工具，避免同时插入重复行。
+        await db.refresh(server, with_for_update=True)
+        if _connection_settings(server) != settings:
+            raise AppError(ErrorCode.CONFLICT, "探测期间连接配置已变更，请重试", status_code=409)
         await _replace_tools(db, server, tools)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         server.last_error = None
         server.last_checked_at = now
         server.tools_cached_at = now
+        # autoflush 和 expire_on_commit 均已关闭。显式刷新集合，确保响应反映本次变更。
+        await db.flush()
+        await db.refresh(server)
+        item = to_item(server)
         await db.commit()
-        logger.warning("mcp refresh ok id=%s tools=%s", public_id, len(tools))
+        return item, tools
     except AppError as exc:
-        logger.error("mcp refresh AppError id=%s: %s", public_id, exc.msg)
-        server.last_error = exc.msg[:2000]
-        server.last_checked_at = datetime.now(timezone.utc)
-        await db.commit()
+        await _record_probe_error(db, server_id, settings, exc.msg)
         raise
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("mcp refresh failed id=%s", public_id)
-        server.last_error = str(exc)[:2000]
-        server.last_checked_at = datetime.now(timezone.utc)
-        await db.commit()
-        raise AppError(ErrorCode.INTERNAL, f"MCP refresh failed: {exc}", status_code=502) from exc
+    except Exception as exc:
+        logger.exception("mcp tool refresh failed id=%s", public_id)
+        message = "MCP 工具列表刷新失败，请检查服务连接和数据库状态"
+        await _record_probe_error(db, server_id, settings, message)
+        raise AppError(ErrorCode.INTERNAL, message, status_code=502) from exc
 
-    server = await get_by_public_id(db, public_id)
-    return to_item(server)
+
+async def refresh_tools(db: AsyncSession, *, public_id: str) -> dict[str, Any]:
+    item, _ = await _refresh_tool_cache(db, public_id)
+    return item
 
 
 async def health_check(db: AsyncSession, *, public_id: str) -> dict[str, Any]:
-    server = await get_by_public_id(db, public_id)
-    env_keys = sorted((server.env or {}).keys()) if isinstance(server.env, dict) else []
-    logger.warning(
-        "mcp health start id=%s transport=%s command=%s envKeys=%s",
-        public_id,
-        server.transport,
-        server.command,
-        env_keys,
-    )
-    client = _build_client(server)
-    try:
-        full_tools = await client.list_tools()
-        await _replace_tools(db, server, full_tools)
-        now = datetime.now(timezone.utc)
-        server.last_error = None
-        server.last_checked_at = now
-        server.tools_cached_at = now
-        await db.commit()
-        server = await get_by_public_id(db, public_id)
-        probe = {
-            "ok": True,
-            "transport": server.transport,
-            "toolCount": len(full_tools),
-            "tools": [{"name": t.name, "description": t.description} for t in full_tools],
-        }
-        logger.warning("mcp health ok id=%s tools=%s", public_id, len(full_tools))
-        return {"ok": True, "server": to_item(server), "probe": probe}
-    except AppError as exc:
-        logger.error("mcp health AppError id=%s: %s", public_id, exc.msg)
-        server.last_error = exc.msg[:2000]
-        server.last_checked_at = datetime.now(timezone.utc)
-        await db.commit()
-        raise
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("mcp health failed id=%s", public_id)
-        server.last_error = str(exc)[:2000]
-        server.last_checked_at = datetime.now(timezone.utc)
-        await db.commit()
-        raise AppError(ErrorCode.INTERNAL, f"MCP health failed: {exc}", status_code=502) from exc
+    item, tools = await _refresh_tool_cache(db, public_id)
+    probe = {
+        "ok": True,
+        "transport": item["transport"],
+        "toolCount": len(tools),
+        "tools": [{"name": t.name, "description": t.description} for t in tools],
+    }
+    return {"ok": True, "server": item, "probe": probe}
 
 
 async def update_tool(
@@ -570,6 +560,7 @@ async def call_tool_on_server(
         chat_timeout = min(float(server.timeout_seconds or 60), 45.0)
     client = _build_client(server, timeout_seconds=chat_timeout)
     safe_args = _sanitize_mssql_tool_args(tool_name, arguments or {})
+    await release_read_connection(db)
     if pool is not None:
         result = await pool.call_tool(server, client, tool_name, safe_args)
     else:

@@ -8,13 +8,13 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from api.services.bidgen.docx_reader import DocBlock, template_paragraph
+from api.services.tenders.slice_rules import is_format_start
 
 if TYPE_CHECKING:
     from api.services.bidgen.tender_parser import TenderInfo
 
 _CHAPTER = re.compile(r"^第[一二三四五六七八九十百\d]+章")
-# 招标文件叫“投标文件格式”；竞争性谈判 / 磋商 / 询比等采购文件叫“响应文件格式”
-_FORMAT_CHAPTER = re.compile(r"^第[一二三四五六七八九十百\d]+章\s*(?:投标|响应|磋商响应|谈判响应|磋商|谈判|应答|申请)文件格式(?:要求)?\s*$")
+# 格式章与老版原件截取共用整段标题判定。
 # 须知 / 评审办法 / 文件格式三类章节的同义写法
 _DOCUMENT_KEYWORDS = (
     ("投标人须知", "供应商须知", "磋商须知", "谈判须知", "响应人须知"),
@@ -112,7 +112,7 @@ def _party_name(content: str) -> str:
 
 def _read_main_info(blocks: list[DocBlock], info: TenderInfo) -> None:
     # 格式章节包含待填写的项目名称、招标人和截止日期，不能作为项目事实。
-    end = next((i for i, block in enumerate(blocks) if _FORMAT_CHAPTER.fullmatch(block.text)), len(blocks))
+    end = next((i for i, block in enumerate(blocks) if is_format_start(block.text)), len(blocks))
     paragraphs = [block.text for block in blocks[:end] if block.kind == "paragraph"]
     text = "\n".join(paragraphs)
     for field_name, pattern in (
@@ -281,11 +281,14 @@ def format_chapter_bodies(blocks: list[DocBlock]) -> Iterator[list[DocBlock]]:
     """取格式章正文，跳过总目录中连续排列的章名。"""
     start = None
     for index, block in enumerate(blocks):
-        if block.kind != "paragraph" or not _CHAPTER.match(block.text):
+        if block.kind != "paragraph":
+            continue
+        heading = is_format_start(block.text)
+        if not heading and not _CHAPTER.match(block.text):
             continue
         if start is not None and start < index:
             yield blocks[start:index]
-        start = index + 1 if _FORMAT_CHAPTER.fullmatch(block.text) else None
+        start = index + 1 if heading else None
     if start is not None and start < len(blocks):
         yield blocks[start:]
 
@@ -428,6 +431,55 @@ def _finish_formats(info: TenderInfo) -> None:
     for item in info.format_items:
         item.has_format = any(block["kind"] == "table" or not re.fullmatch(
             r"[（(]?\s*(?:格式自拟|自拟格式)\s*[）)]?[。.]?", block.get("text", "")) for block in item.template)
+
+
+def supplement_fusion_facts(blocks: list[DocBlock], info: TenderInfo) -> None:
+    """仅补读融合版正文。保留标段数量与实际包号的区别，不取投标格式里的示例。"""
+    lines = []
+    for block in blocks:
+        if is_format_start(block.text):
+            break
+        if block.kind == "paragraph":
+            lines.append(block.text.strip())
+        else:
+            lines.extend(cell.strip() for row in block.rows for cell in row)
+    text = "\n".join(lines)
+    if not info.tender_no:
+        numbers = set(re.findall(
+            r"(?:本项目|本工程)?招标编号\s*为[：:]?[ \t]*([A-Za-z0-9][A-Za-z0-9._/-]*)(?=[ \t]*(?:[；;。，,]|$))",
+            text, re.M))
+        if len(numbers) == 1:
+            info.tender_no = numbers.pop()
+        elif numbers:
+            info.warnings.append("正文出现多个招标编号，请按本次标段核对后填报。")
+    if not info.bid_deadline:
+        dates = set(re.findall(
+            r"投标(?:文件(?:的)?递交)?截止时间(?:[（(]投标截止时间[，,]下同[）)])?[ \t]*[：:][ \t]*"
+            r"(\d{4}-\d{1,2}-\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?)(?![\d:])", text))
+        parsed = set()
+        for raw in dates:
+            try:
+                value = datetime.strptime(raw.replace("T", " "), "%Y-%m-%d %H:%M" + (":%S" if raw.count(":") == 2 else ""))
+                if value.second:
+                    break  # 填报只支持分钟精度，不能悄悄丢弃秒数。
+                parsed.add(value.isoformat(timespec="minutes"))
+            except ValueError:
+                break
+        else:
+            if len(parsed) == 1:
+                info.bid_deadline = parsed.pop()
+        if dates and not info.bid_deadline:
+            info.warnings.append("投标截止时间无效、精度不符或有多个取值，请核对最新公告。")
+
+    def party(value: str) -> str:
+        return re.split(r"[（(]盖(?:单位|公)?章[）)]|(?:招标代理机构|地\s*址|联系人|项目负责人|电\s*话)\s*[:：]", value)[0].strip()
+
+    names = [party(name) for name in info.purchasers]
+    names = [name for name in names if name and not re.fullmatch(r"(?:详)?见投标人须知前附表[。.]?", name)]
+    info.purchasers = list(dict.fromkeys(names))
+    info.agency = party(info.agency)
+    if not info.lots and not info.package_no and re.search(r"^标段划分[：:]\s*(?:1|一)(?:个标段)?[；;。]?$", text, re.M):
+        info.warnings.append("正文注明仅一个标段，未提供独立包号。请按招标文件确认本次标段标识。")
 
 
 def parse_integrated_document(blocks: list[DocBlock], info: TenderInfo, *, legacy_format: bool = False) -> None:

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
+from starlette.types import Receive, Scope, Send
 
 from api.deps import AdminUser, CurrentUser, DbSession
 from api.services.workflows import crud as crud_svc
@@ -161,6 +162,21 @@ async def workflows_runs_list(
     )
 
 
+class _WorkflowResponse(EventSourceResponse):
+    """发送中断时生成器可能仍停在 yield，发送异常也可能跳过后台任务。"""
+
+    def __init__(self, events: runner_svc.Stream) -> None:
+        super().__init__(events)
+        self.events = events
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.events.aclose()
+
+
 @router.post("/{workflow_id}/runs")
 async def workflows_run(
     workflow_id: str,
@@ -168,28 +184,15 @@ async def workflows_run(
     db: DbSession,
     user: CurrentUser,
 ) -> EventSourceResponse:
-    wf = await crud_svc.get_by_public_id(db, workflow_id)
-    use_draft = bool(body.useDraft) and not body.sessionId
-    await crud_svc.resolve_run_version(db, wf, use_draft=use_draft)
     trigger = (body.trigger or "").strip() or ("chat" if body.sessionId else "trial")
+    events = await runner_svc.prepare_run(
+        db,
+        workflow_public_id=workflow_id,
+        input_data=body.input,
+        use_draft=body.useDraft,
+        created_by=user.id,
+        trigger=trigger,
+        session_id=body.sessionId,
+    )
 
-    async def event_generator():  # noqa: ANN202
-        try:
-            async for ev in runner_svc.run_workflow(
-                db,
-                workflow_public_id=workflow_id,
-                input_data=body.input,
-                use_draft=use_draft,
-                created_by=user.id,
-                trigger=trigger,
-                session_id=body.sessionId,
-            ):
-                yield ev
-        except Exception as exc:  # noqa: BLE001
-            msg = str(getattr(exc, "msg", None) or exc)
-            yield {
-                "event": "error",
-                "data": json.dumps({"msg": msg}, ensure_ascii=False),
-            }
-
-    return EventSourceResponse(event_generator())
+    return _WorkflowResponse(events)

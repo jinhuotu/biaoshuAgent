@@ -6,8 +6,10 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
+from api.services.document_rules.bidder import company_key, foreign_bidder
 from common.config import get_settings
 
+_FILE_RE = re.compile(r"^[a-f0-9]{12}(?:\.format)?\.(docx|pdf)$", re.I)
 _INVITE_ID_RE = re.compile(r"^[a-f0-9]{10,16}$", re.I)
 _INVITE_TEXT_MAX = 80_000
 
@@ -26,6 +28,19 @@ def tenders_output_dir() -> Path:
     root = Path(get_settings().storage_root).expanduser().resolve()
     path = root / "tenders"
     path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def resolve_output_file(file_name: str):
+    from common.errors import AppError, ErrorCode
+
+    name = (file_name or "").strip().replace("\\", "/").split("/")[-1]
+    if not _FILE_RE.match(name):
+        raise AppError(ErrorCode.BAD_REQUEST, "invalid tender file name", status_code=400)
+    path = (tenders_output_dir() / name).resolve()
+    root = tenders_output_dir()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise AppError(ErrorCode.NOT_FOUND, "tender file not found", status_code=404)
     return path
 
 
@@ -154,8 +169,6 @@ def find_qualification_pdf() -> Path | None:
 
 def qualification_matches_company(path: Path, bidder_name: str) -> bool:
     """A global attachment requires positive identity evidence before adoption."""
-    from api.services.tenders.company_identity import company_key, foreign_bidder
-
     if not company_key(bidder_name):
         return False
     try:

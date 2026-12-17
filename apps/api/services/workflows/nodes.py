@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
+import anyio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -23,11 +24,11 @@ from api.services.ai.chat_images import (
     llm_image_parts,
     read_local_image,
 )
+from api.services.ai.llm import LLMClient
 from api.services.knowledge.chunking import summarize_layout_case_for_prompt
 from api.services.knowledge.ingest import search_knowledge_docs
 from api.services.layouts import parse_plan, plan_summary, prepare_plan, render_plan_png
 from api.services.layouts.brief import (
-    apply_layout_brief,
     attach_site_polygon,
     parse_layout_brief,
     prune_unmentioned_site_context,
@@ -261,7 +262,8 @@ async def execute_node(
 ) -> dict[str, Any]:
     """执行单节点并返回 detail 摘要（同时原地修改 state）。"""
     ntype = str(node.get("type") or "").strip()
-    data = node.get("data") if isinstance(node.get("data"), dict) else {}
+    raw_data = node.get("data")
+    data = raw_data if isinstance(raw_data, dict) else {}
     if ntype == "start":
         return await _exec_start(state)
     if ntype == "knowledge":
@@ -443,8 +445,8 @@ def _collect_system_parts(
 
             raw = LAYOUT_LLM_SYSTEM_PROMPT
         parts.append(raw)
-    vars_map = state.get("vars") if isinstance(state.get("vars"), dict) else {}
-    system_hint = vars_map.get("systemHint")
+    vars_map = state.get("vars")
+    system_hint = vars_map.get("systemHint") if isinstance(vars_map, dict) else None
     if system_hint:
         parts.append(str(system_hint))
     return parts
@@ -497,8 +499,8 @@ def _collect_user_text(
         user_parts.append(f"【本会话前文】场地与规模若与当前任务冲突，以当前任务和读图为准。\n{history}")
     if context:
         user_parts.append(context)
-    vars_map = state.get("vars") if isinstance(state.get("vars"), dict) else {}
-    instruction = vars_map.get("instruction")
+    vars_map = state.get("vars")
+    instruction = vars_map.get("instruction") if isinstance(vars_map, dict) else None
     if instruction:
         user_parts.append(f"【生成指令】\n{instruction}")
     if extra:
@@ -516,7 +518,7 @@ async def _resolve_model_client(
     default_mode: str = "fast",
     require_vision: bool = False,
     allow_image_gen: bool = False,
-):
+) -> tuple[LLMClient, str, str | None]:
     mode = str(data.get("mode") or default_mode).strip().lower()
     if mode not in {"fast", "deep"}:
         mode = "fast"
@@ -540,7 +542,7 @@ def _is_text_image_xor_error(exc: BaseException) -> bool:
 
 
 async def _complete_maybe_text_only(
-    client: Any,
+    client: LLMClient,
     messages: list[dict[str, Any]],
     *,
     mode: str,
@@ -684,7 +686,7 @@ async def iter_agent_node(
     *,
     data: dict[str, Any],
     state: dict[str, Any],
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[dict[str, Any], None]:
     """智能体节点：yield {kind:sse|detail}，不另开 asyncio.Task。"""
     agent_id = str(data.get("agentId") or data.get("agent_id") or "").strip()
     node_tool_ids = [
@@ -776,7 +778,7 @@ async def iter_agent_node(
     accumulated = ""
     last_tool: dict[str, Any] | None = None
     pending_args: dict[str, Any] = {}
-    async for ev in run_chat_with_mcp(
+    upstream = run_chat_with_mcp(
         db,
         client=client,
         llm_messages=messages,
@@ -788,28 +790,40 @@ async def iter_agent_node(
         tools_enabled=tools_enabled,
         allowed_tool_ids=allowed,
         persist_hot=persist_hot,
-    ):
-        event = str(ev.get("event") or "")
-        try:
-            payload = json.loads(ev.get("data") or "{}")
-        except json.JSONDecodeError:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        if event == "delta":
-            accumulated += str(payload.get("text") or "")
-            yield {"kind": "sse", "event": "delta", "payload": payload}
-        elif event == "tool":
-            yield {"kind": "sse", "event": "tool", "payload": payload}
-            if payload.get("phase") == "call" and isinstance(payload.get("arguments"), dict):
-                pending_args = payload["arguments"]
-            elif payload.get("phase") == "result":
-                last_tool = payload
-                _remember_saved_path(state, pending_args, payload)
-        elif event == "error":
-            yield {"kind": "sse", "event": "error", "payload": payload}
-        elif event == "__final__":
-            accumulated = str(payload.get("content") or accumulated)
+    )
+    complete = False
+    try:
+        async for ev in upstream:
+            event = str(ev.get("event") or "")
+            try:
+                payload = json.loads(ev.get("data") or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            if event == "delta":
+                accumulated += str(payload.get("text") or "")
+                yield {"kind": "sse", "event": "delta", "payload": payload}
+            elif event == "tool":
+                yield {"kind": "sse", "event": "tool", "payload": payload}
+                if payload.get("phase") == "call" and isinstance(payload.get("arguments"), dict):
+                    pending_args = payload["arguments"]
+                elif payload.get("phase") == "result":
+                    last_tool = payload
+                    _remember_saved_path(state, pending_args, payload)
+            elif event == "error":
+                yield {"kind": "sse", "event": "error", "payload": payload}
+                return
+            elif event == "__final__":
+                complete = "content" in payload
+                accumulated = str(payload.get("content") or accumulated)
+    finally:
+        # 上游持有本轮 MCP 会话。提前停止消费时也要在当前任务中释放。
+        if close := getattr(upstream, "aclose", None):
+            with anyio.CancelScope(shield=True):
+                await close()
+    if not complete:
+        raise AppError(ErrorCode.INTERNAL, "模型响应中断，未收到完整结果")
 
     state["output"] = accumulated
     if last_tool is not None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from api.services.tenders.quote import parse_quote_from_text, parse_quote_path
+from api.services.document_rules.quote_sheet import parse_quote_from_text, parse_quote_path
 
 from .table_parser import parse as parse_table
 from .types import LineCandidate

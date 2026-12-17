@@ -99,7 +99,7 @@ def finalize_business_responses(doc, brief, *, full_bid: bool = False):
     """
     if not getattr(brief, "autoDraftBizResp", False) or not brief.bizDeviationLines:
         return []
-    from api.services.tenders.pdf_format import toc_block_ids
+    from api.services.tenders.format_index import toc_block_ids
 
     block = toc_block_ids(doc)
     if full_bid:
@@ -186,7 +186,7 @@ def finalize_business_responses(doc, brief, *, full_bid: bool = False):
     if (not has_deviation or fallback or display_rows) and not doc.element.xpath(
         './/w:bookmarkStart[@w:name="biz_checklist"]'
     ):
-        from api.services.tenders.document import _bookmark_paragraph
+        from api.services.tenders.word_bookmarks import _bookmark_paragraph
 
         title = doc.add_paragraph("商务响应完整性核对表")
         _bookmark_paragraph(title, "biz_checklist")

@@ -5,15 +5,55 @@ from __future__ import annotations
 import logging
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from common.redaction import redact_text
+
+_request_id: ContextVar[str] = ContextVar("request_id", default="-")
+
+
+def current_request_id() -> str:
+    return _request_id.get()
+
+
+@contextmanager
+def request_context(request_id: str) -> Iterator[None]:
+    """每个异步请求独立绑定，流结束、异常和客户端取消都会恢复原上下文。"""
+    token = _request_id.set(request_id)
+    try:
+        yield
+    finally:
+        _request_id.reset(token)
+
+
+class RedactingFormatter(logging.Formatter):
+    """包装原格式器。参数插值和异常堆栈格式化之后再脱敏，避免污染共享 LogRecord。"""
+
+    def __init__(self, delegate: logging.Formatter | None = None) -> None:
+        super().__init__()
+        self.delegate = delegate or logging.Formatter()
+
+    def format(self, record: logging.LogRecord) -> str:
+        local = copy(record)
+        request_id = local.__dict__.setdefault("request_id", current_request_id())
+        rendered = self.delegate.format(local)
+        if local.name == "uvicorn.access" and request_id != "-":
+            rendered += f" | request_id={request_id}"
+        return redact_text(rendered)
+
 
 _LOG_DATE_RE = re.compile(r"^weitai-agent\.(\d{4}-\d{2}-\d{2})\.log$")
 
 
 class DailyFileHandler(logging.FileHandler):
     """按本地日期写 weitai-agent.YYYY-MM-DD.log，避免 Windows 上 rename 锁文件。"""
+
     def __init__(self, directory: Path, prefix: str = "weitai-agent"):
         self.directory = Path(directory)
         self.prefix = prefix
@@ -29,7 +69,7 @@ class DailyFileHandler(logging.FileHandler):
                 if stamp != self._stamp:
                     if self.stream:
                         self.stream.close()
-                        self.stream = None  # type: ignore[assignment]
+                        self.stream = None
                     self._stamp = stamp
                     self.baseFilename = str(self.directory / f"{self.prefix}.{stamp}.log")
                     self.stream = self._open()
@@ -76,29 +116,54 @@ def purge_expired_log_files(
 
 
 def setup_logging(level: str = "INFO") -> None:
-    """覆盖 root handler：stdout + logs/weitai-agent.日期.log。"""
+    """仅替换本应用安装的处理器，重复创建应用时保留宿主的日志收集器。"""
     from common.config import get_settings
 
     settings = get_settings()
     log_dir = Path(settings.log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        n = purge_expired_log_files(log_dir=log_dir, days=settings.log_retention_days)
-        if n:
-            print(f"purged {n} expired log files from {log_dir}", file=sys.stderr)
-    except OSError:
-        pass
+    root = logging.getLogger()
+    root.setLevel(level.upper())
+    for handler in list(root.handlers):
+        if handler.name in {"weitai.stdout", "weitai.daily"}:
+            root.removeHandler(handler)
+            handler.close()
 
-    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
-    stream = logging.StreamHandler(sys.stdout)
-    stream.setFormatter(fmt)
-    file_h = DailyFileHandler(log_dir)
-    file_h.setFormatter(fmt)
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        handlers=[stream, file_h],
-        force=True,
+    formatter = RedactingFormatter(
+        logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(name)s | request_id=%(request_id)s | %(message)s"
+        )
     )
+    stream = logging.StreamHandler(sys.stdout)
+    stream.name = "weitai.stdout"
+    stream.setLevel(root.level)
+    stream.setFormatter(formatter)
+    root.addHandler(stream)
+
+    # 保留现有格式，同时覆盖宿主与 Uvicorn 自己持有的控制台和文件处理器。
+    for name in (None, "uvicorn", "uvicorn.access", "uvicorn.error"):
+        for handler in logging.getLogger(name).handlers:
+            if isinstance(handler, logging.StreamHandler) and not isinstance(
+                handler.formatter, RedactingFormatter
+            ):
+                handler.setFormatter(RedactingFormatter(handler.formatter))
+
+    # DEBUG 只开启 SQL 模板，避免 SQLAlchemy DEBUG 逐行打印查询结果。
+    logging.getLogger("sqlalchemy.engine").setLevel(
+        logging.INFO if root.level == logging.DEBUG else max(root.level, logging.WARNING)
+    )
+    try:
+        file_h = DailyFileHandler(log_dir)
+    except OSError:
+        root.warning("日志目录不可写，保留控制台日志")
+        return
+    file_h.name = "weitai.daily"
+    file_h.setLevel(root.level)
+    file_h.setFormatter(formatter)
+    root.addHandler(file_h)
+    try:
+        purge_expired_log_files(log_dir=log_dir, days=settings.log_retention_days)
+    except OSError:
+        root.warning("过期日志清理失败，稍后重试")
 
 
 def get_logger(name: str) -> logging.Logger:

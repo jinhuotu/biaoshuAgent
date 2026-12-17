@@ -24,7 +24,7 @@ from api.services.knowledge.ingest import (
 )
 from api.services.knowledge.parsers import extract_text_from_file
 from api.services.knowledge.queue import notify_ingest_worker, stage_ingest_task
-from api.services.menus import user_is_admin
+from api.services.permissions import user_is_admin
 from api.services.tenders import library_kb as library
 from api.services.tenders.facts import apply_correction
 from api.services.tenders.material_identity import standard_material_key

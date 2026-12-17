@@ -5,18 +5,18 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from api.services.document_rules.quote_headers import quote_role
 from api.services.quotes.catalog import money
 from api.services.quotes.contract import EXPORT_SHEETS, current_pack_id, normalize_purpose
 from api.services.quotes.library import quotes_output_dir
 from api.services.quotes.packs import QuotePack, load_pack
 from api.services.quotes.schema import QuoteLineIn
 from common.errors import AppError, ErrorCode
-from api.services.tenders.tables import quote_role
 
 _TWO = Decimal("0.01")
 _FILE_RE = re.compile(r"^[a-f0-9]{12}\.xlsx$", re.I)

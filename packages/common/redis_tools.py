@@ -3,7 +3,7 @@
 Key 规范：
   ratelimit:chat:{user_id}           ZSet（score=时间戳）
   lock:chat:session:{session_id}     String（SET NX EX）
-  embed:cache:{sha256(model|text)}   String（JSON float[]）
+  embed:cache:{sha256(scope|text)}   String（JSON float[]）
 """
 
 from __future__ import annotations
@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import secrets
 import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import cast
 
 from common.config import get_settings
 from common.errors import AppError, ErrorCode
@@ -53,9 +55,7 @@ async def check_sliding_rate_limit(
     settings = get_settings()
     limit = max_requests if max_requests is not None else settings.chat_rate_limit_max
     window = (
-        window_seconds
-        if window_seconds is not None
-        else settings.chat_rate_limit_window_seconds
+        window_seconds if window_seconds is not None else settings.chat_rate_limit_window_seconds
     )
     if limit <= 0:
         return
@@ -73,7 +73,7 @@ async def check_sliding_rate_limit(
     if int(count) > limit:
         await redis.zrem(key, member)
         raise AppError(
-            ErrorCode.FORBIDDEN,
+            ErrorCode.TOO_MANY_REQUESTS,
             f"请求过于频繁，请 {window} 秒后再试",
             status_code=429,
         )
@@ -91,24 +91,27 @@ class SessionLock:
 
     async def acquire(self, *, wait_seconds: float = 0.0) -> bool:
         redis = get_redis()
-        deadline = time.time() + max(0.0, wait_seconds)
+        deadline = time.monotonic() + max(0.0, wait_seconds)
         while True:
             ok = await redis.set(self.key, self.token, nx=True, ex=self.ttl)
             if ok:
                 self._held = True
                 return True
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.05)
+
+    async def _eval_owned(self, script: str, *args: str) -> bool:
+        """续租和释放共用持有者校验。redis-py 的 eval 注解同时包含同步和异步结果。"""
+        result = get_redis().eval(script, 1, self.key, self.token, *args)
+        return bool(await cast(Awaitable[int], result))
 
     async def renew(self) -> bool:
         """延长锁 TTL；仅当仍由本 token 持有时成功。"""
         if not self._held:
             return False
-        redis = get_redis()
         try:
-            ok = await redis.eval(_RENEW_LOCK_LUA, 1, self.key, self.token, str(int(self.ttl)))
-            return bool(ok)
+            return await self._eval_owned(_RENEW_LOCK_LUA, str(int(self.ttl)))
         except Exception as exc:  # noqa: BLE001
             logger.warning("session lock renew failed key=%s: %s", self.key, exc)
             return False
@@ -116,9 +119,8 @@ class SessionLock:
     async def release(self) -> None:
         if not self._held:
             return
-        redis = get_redis()
         try:
-            await redis.eval(_RELEASE_LOCK_LUA, 1, self.key, self.token)
+            await self._eval_owned(_RELEASE_LOCK_LUA)
         finally:
             self._held = False
 
@@ -161,22 +163,27 @@ async def session_lock(
 
 
 def _embed_cache_key(model: str, text: str) -> str:
-    digest = hashlib.sha256(f"{model}|{text}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{model}|{text}".encode()).hexdigest()
     return f"embed:cache:{digest}"
 
 
-async def get_cached_embedding(model: str, text: str) -> list[float] | None:
-    redis = get_redis()
-    raw = await redis.get(_embed_cache_key(model, text))
+def _cached_vector(raw: str | bytes | None) -> list[float] | None:
+    """缓存可能来自旧版本或中断写入，单项损坏按未命中处理。"""
     if not raw:
         return None
     try:
         data = json.loads(raw)
-        if isinstance(data, list):
-            return [float(x) for x in data]
-    except (json.JSONDecodeError, TypeError, ValueError):
+        if not isinstance(data, list) or not data:
+            return None
+        if any(type(x) not in (int, float) or not math.isfinite(x) for x in data):
+            return None
+        return [float(x) for x in data]
+    except (ValueError, TypeError, OverflowError):
         return None
-    return None
+
+
+async def get_cached_embedding(model: str, text: str) -> list[float] | None:
+    return _cached_vector(await get_redis().get(_embed_cache_key(model, text)))
 
 
 async def set_cached_embedding(model: str, text: str, vector: list[float]) -> None:
@@ -184,7 +191,7 @@ async def set_cached_embedding(model: str, text: str, vector: list[float]) -> No
     redis = get_redis()
     await redis.set(
         _embed_cache_key(model, text),
-        json.dumps(vector),
+        json.dumps(vector, allow_nan=False),
         ex=settings.chat_embed_cache_ttl_seconds,
     )
 
@@ -198,22 +205,8 @@ async def get_cached_embeddings_batch(
     if not keys:
         return [], []
     raws = await redis.mget(keys)
-    vectors: list[list[float] | None] = []
-    missing: list[int] = []
-    for i, raw in enumerate(raws):
-        if not raw:
-            vectors.append(None)
-            missing.append(i)
-            continue
-        try:
-            data = json.loads(raw)
-            vectors.append([float(x) for x in data] if isinstance(data, list) else None)
-            if vectors[-1] is None:
-                missing.append(i)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            vectors.append(None)
-            missing.append(i)
-    return vectors, missing
+    vectors = [_cached_vector(raw) for raw in raws]
+    return vectors, [i for i, vector in enumerate(vectors) if vector is None]
 
 
 async def set_cached_embeddings_batch(
@@ -227,7 +220,7 @@ async def set_cached_embeddings_batch(
     for text, vec in zip(texts, vectors, strict=True):
         pipe.set(
             _embed_cache_key(model, text),
-            json.dumps(vec),
+            json.dumps(vec, allow_nan=False),
             ex=settings.chat_embed_cache_ttl_seconds,
         )
     await pipe.execute()

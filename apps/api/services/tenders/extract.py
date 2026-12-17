@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from api.services.tenders.prompts import get_prompt
-
 import asyncio
 import json
 import logging
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -15,42 +14,57 @@ from uuid import uuid4
 from fastapi import UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.services.ai.llm import LLMClient
 from api.services.knowledge.classify import should_skip_kb_retrieval
-from api.services.knowledge.ingest import search_knowledge_docs
 from api.services.knowledge.parsers import assert_supported, extract_text_from_file, sniff_extension
 from api.services.layouts.parse import extract_json_object
 from api.services.models.runtime import build_llm_client
-from api.services.word_convert import convert_doc_to_docx
 from api.services.tenders.assets import save_invitation_text, tender_invitations_dir
-from api.services.tenders.quote import (
-    attach_sheet,
-    parse_quote_path,
-    sheet_from_quote_records,
-)
+from api.services.tenders.document_parser import DocumentStructure
 from api.services.tenders.history import (
     contains_foreign_bidder,
     latest_agent_profile,
     latest_company_profile,
-    load_history_playbooks,
     playbooks_prompt_block,
 )
-from api.services.tenders.placeholders import collect_slots, this_bid_keys
+from api.services.tenders.history import (
+    load_history_playbooks as load_history_playbooks,  # 兼容旧调用方，分块抽取不读取历史标书
+)
+from api.services.tenders.invitation_format import (
+    outline_notes,
+    prepare_format_preview,
+    read_outline,
+)
+from api.services.tenders.invitation_materials import (
+    InvitationMaterials,
+    ReviewedMaterials,
+    review_materials,
+)
+from api.services.tenders.knowledge_recall import recall_knowledge as _recall_knowledge
+from api.services.tenders.performance_tracker import PerformanceTracker
+from api.services.tenders.prompts import get_prompt
+from api.services.tenders.quote import (
+    QuoteSheet,
+    attach_sheet,
+    parse_quote_path,
+    sheet_from_quote_records,
+)
 from api.services.tenders.schema import (
     COMPANY_FIELD_KEYS,
     BidBrief,
     DeviationLine,
+    OutlineItem,
     PerformanceLine,
     PlaceholderItem,
     default_brief,
 )
+from api.services.word_convert import convert_doc_to_docx
 from common.config import get_settings
 from common.errors import AppError, ErrorCode
 
 logger = logging.getLogger("api.tenders.extract")
 
 _INVITE_MAX_CHARS = 18000
-_KB_MAX_CHARS = 6000
-_KB_QUAL_TAIL = " 投标资格 保证金 交货期 付款比例 类似业绩"
 _KB_FORMAT_QUERY = "投标文件格式 响应文件格式 响应函格式 报价表 偏离表 目录 装订"
 
 # 允许用邀请书覆盖的字段。投标人/法人/代理人一律不改。
@@ -132,7 +146,14 @@ def parse_extract_payload(raw: str) -> dict[str, Any]:
     """从模型输出抽出 JSON。供测试与生成共用。"""
     try:
         payload = extract_json_object(raw, prefer_keys=_TENDER_JSON_KEYS)
-        for key in ('requiredMaterials', 'missingMaterials', 'deviationLines', 'performanceLines', 'quoteLines', 'materialIntents'):
+        for key in (
+            "requiredMaterials",
+            "missingMaterials",
+            "deviationLines",
+            "performanceLines",
+            "quoteLines",
+            "materialIntents",
+        ):
             if isinstance(payload.get(key), dict):
                 payload[key] = [payload[key]]
         return payload
@@ -213,10 +234,12 @@ def apply_extract_patch(base: BidBrief, patch: dict[str, Any]) -> tuple[BidBrief
         data["factoryRole"] = role[:80]
         applied.append("factoryRole")
     if not str(data.get("techPlanNote") or "").strip():
-        from api.services.tenders.categories import LEGACY_TECH_FIELDS
+        from api.services.tenders.tech_text import LEGACY_TECH_FIELDS
 
         joined = "\n\n".join(
-            str(data.get(field) or "").strip() for field in LEGACY_TECH_FIELDS if str(data.get(field) or "").strip()
+            str(data.get(field) or "").strip()
+            for field in LEGACY_TECH_FIELDS
+            if str(data.get(field) or "").strip()
         )
         if joined:
             data["techPlanNote"] = joined
@@ -240,9 +263,12 @@ def fill_empty_company_fields(
         elif isinstance(profile, dict):
             sources.append(profile)
     from api.services.tenders.company_identity import same_company
+
     selected = (brief.bidderName or "").strip()
     if not selected:
-        selected = next((str(p.get("bidderName") or "").strip() for p in sources if p.get("bidderName")), "")
+        selected = next(
+            (str(p.get("bidderName") or "").strip() for p in sources if p.get("bidderName")), ""
+        )
     sources = [p for p in sources if same_company(p.get("bidderName"), selected)]
     for key in COMPANY_FIELD_KEYS:
         if str(data.get(key) or "").strip():
@@ -394,7 +420,10 @@ _YUAN_NUM = r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?
 
 
 def apply_invite_letter_fields(
-    brief: BidBrief, invitation: str, *, file_name: str = "",
+    brief: BidBrief,
+    invitation: str,
+    *,
+    file_name: str = "",
 ) -> BidBrief:
     """从招标书正文抽工期/有效期/控制价栏目，各标通用，不改投标人。"""
     text = invitation or ""
@@ -481,11 +510,29 @@ _BID_SCOPE = re.compile(
 )
 
 
-_FACT_LABELS = frozenset({
-    "项目名称", "采购项目名称", "招标项目名称", "工程名称", "采购人", "采购人名称",
-    "招标人", "招标人名称", "采购单位", "采购单位名称", "询价人", "询价单位",
-    "项目单位", "招标编号", "采购编号", "询价编号", "项目编号", "待填写", "待填",
-})
+_FACT_LABELS = frozenset(
+    {
+        "项目名称",
+        "采购项目名称",
+        "招标项目名称",
+        "工程名称",
+        "采购人",
+        "采购人名称",
+        "招标人",
+        "招标人名称",
+        "采购单位",
+        "采购单位名称",
+        "询价人",
+        "询价单位",
+        "项目单位",
+        "招标编号",
+        "采购编号",
+        "询价编号",
+        "项目编号",
+        "待填写",
+        "待填",
+    }
+)
 _DOCUMENT_TITLE_END = re.compile(
     r"(?:采购询价(?:文件|函)|询价采购文件|采购文件|采购公告|询价文件|询价函|询价公告|"
     r"招标文件|招标公告|竞争性谈判文件|竞争性磋商文件|比选文件)"
@@ -499,14 +546,17 @@ def _missing_project_fact(value: Any) -> bool:
         return True
     if re.fullmatch(r"[_—\-….]+|[xX×]{2,}", raw):
         return True
-    return bool(re.search(
-        r"[（(【\[]\s*(?:项目名称|采购项目名称|采购人名称|招标人名称|采购人|招标人|"
-        r"招标编号|采购编号|询价编号)\s*[)）】\]]", raw,
-    ))
+    return bool(
+        re.search(
+            r"[（(【\[]\s*(?:项目名称|采购项目名称|采购人名称|招标人名称|采购人|招标人|"
+            r"招标编号|采购编号|询价编号)\s*[)）】\]]",
+            raw,
+        )
+    )
 
 
 def _project_name_candidate(value: str) -> str:
-    name = re.sub(r"\s+", "", value).strip("，,。；;《》\"“”")
+    name = re.sub(r"\s+", "", value).strip('，,。；;《》"“”')
     if len(name) < 6 or len(name) > 400 or _missing_project_fact(name):
         return ""
     if any(word in name for word in ("由招标人", "示范文本", "请填写", "以下简称", "详见附件")):
@@ -536,15 +586,14 @@ def _project_from_cover(text: str) -> str:
             return inline
         # 封面常把项目名、包号和“采购询价函”写成相邻的三个段落。
         for start in range(index - 1, max(-1, index - 6), -1):
-            if (
-                not re.search(r"项目|工程", lines[start])
-                or not _project_name_candidate(lines[start])
+            if not re.search(r"项目|工程", lines[start]) or not _project_name_candidate(
+                lines[start]
             ):
                 continue
             if re.search(r"[：:|。；;]|招标人|采购人|项目单位", lines[start]):
                 continue
             pieces = [lines[start]]
-            for tail in lines[start + 1:index]:
+            for tail in lines[start + 1 : index]:
                 if re.match(r"^(?:包[一二三四五六七八九十百0-9]+|第.+包|标段)", tail):
                     pieces.append(tail)
             candidate = _project_from_title("".join(pieces))
@@ -556,9 +605,10 @@ def _project_from_cover(text: str) -> str:
 def _project_from_attachment(text: str) -> str:
     candidates = set()
     for match in re.finditer(
-        r"《([^》\n]{6,400}?)(?:订货技术要求|采购技术要求|技术规格书)》", text,
+        r"《([^》\n]{6,400}?)(?:订货技术要求|采购技术要求|技术规格书)》",
+        text,
     ):
-        context = text[max(0, match.start() - 50):match.start()]
+        context = text[max(0, match.start() - 50) : match.start()]
         if not re.search(r"附件|详见|祥见|本项目|本次采购", context):
             continue
         if re.search(r"类似业绩|历史项目|往年项目", context):
@@ -586,7 +636,7 @@ def _fill_project_facts(data: dict, text: str, *, file_name: str = "") -> None:
             data[key] = ""
     if not data.get("projectName"):
         for hit in _PROJECT_NAME.finditer(text or ""):
-            if text[max(0, hit.start() - 2):hit.start()] in {"采购", "询价"}:
+            if text[max(0, hit.start() - 2) : hit.start()] in {"采购", "询价"}:
                 continue
             name = re.sub(r"\s+", "", hit.group(1)).strip("，,。")
             if not _project_name_candidate(name) or "示范" in name or "由招标人" in name:
@@ -595,7 +645,8 @@ def _fill_project_facts(data: dict, text: str, *, file_name: str = "") -> None:
             break
     if not data.get("projectName"):
         for hit in re.finditer(
-            r"(?:采购项目名称|询价项目名称|采购名称|询价名称)\s*[:：|]\s*([^\n；;|]{6,400})", text,
+            r"(?:采购项目名称|询价项目名称|采购名称|询价名称)\s*[:：|]\s*([^\n；;|]{6,400})",
+            text,
         ):
             name = _project_name_candidate(hit.group(1))
             if name:
@@ -603,7 +654,8 @@ def _fill_project_facts(data: dict, text: str, *, file_name: str = "") -> None:
                 break
     if not data.get("projectName"):
         data["projectName"] = (
-            _project_from_cover(text) or _project_from_attachment(text)
+            _project_from_cover(text)
+            or _project_from_attachment(text)
             or _project_from_filename(file_name)
         )
     if not str(data.get("tenderer") or "").strip():
@@ -618,7 +670,8 @@ def _fill_project_facts(data: dict, text: str, *, file_name: str = "") -> None:
         )
         for hit in re.finditer(rf"(?:{labels})\s*[:：|]\s*([^\n；;|]{{4,160}})", text):
             org = re.split(
-                r"\s+(?:地址|联系人|联系电话|采购编号|询价编号)\s*[:：]", hit.group(1),
+                r"\s+(?:地址|联系人|联系电话|采购编号|询价编号)\s*[:：]",
+                hit.group(1),
             )[0]
             org = re.sub(r"[（(](?:盖章|盖单位章)[)）].*$", "", org)
             org = re.sub(r"\s+", "", org).strip("，,。")
@@ -634,7 +687,8 @@ def _fill_project_facts(data: dict, text: str, *, file_name: str = "") -> None:
         else:
             for hit in re.finditer(
                 r"(?:询价(?:文件|项目)?编号|采购项目编号)\s*[:：为|]?\s*"
-                r"([A-Za-z0-9][A-Za-z0-9\-_/]{2,63})", text,
+                r"([A-Za-z0-9][A-Za-z0-9\-_/]{2,63})",
+                text,
             ):
                 if not _missing_project_fact(hit.group(1)):
                     data["tenderNo"] = hit.group(1)
@@ -649,138 +703,175 @@ def _fill_project_facts(data: dict, text: str, *, file_name: str = "") -> None:
                 data["bidContent"] = body[:400]
 
 
-async def parse_invitation(
-    db: AsyncSession,
-    upload: UploadFile | list[UploadFile],
-    *,
-    kb_ids: list[str] | None = None,
-    current: BidBrief | None = None,
-    quote_upload: UploadFile | list[UploadFile] | None = None,
-    quote_record_ids: list[str] | None = None,
-    created_by: int | None = None,
-    persist_library: bool = True,
-    volume_locked: bool = False,
-) -> dict[str, Any]:
-    from api.services.tenders.performance_tracker import PerformanceTracker
-    tracker = PerformanceTracker()
-    tracker.start_total()
-    from types import SimpleNamespace
-    uploads = list(upload) if isinstance(upload, (list, tuple)) else [upload]
-    quotes = list(quote_upload) if isinstance(quote_upload, (list, tuple)) else ([quote_upload] if quote_upload else [])
+@dataclass
+class _Invitation:
+    """路径与原名按上传顺序对应，首份文件决定邀请书 ID。"""
+
+    names: list[str | None]
+    paths: list[Path]
+    text: str
+    invitation_id: str
+    page_count: int
+    ocr_pages: int
+    ocr_capped: bool
+    max_ocr: int
+
+    @property
+    def path(self) -> Path:
+        return self.paths[0]
+
+
+@dataclass
+class _Quotes:
+    names: list[str | None]
+    warnings: list[str]
+    path: Path | None = None
+    merged_sheet: QuoteSheet | None = None
+    merged_names: list[str] = field(default_factory=list)
+
+    @property
+    def first_name(self) -> str | None:
+        return self.names[0] if self.names else None
+
+
+def _uploads(value: UploadFile | list[UploadFile] | None) -> list[UploadFile]:
+    if isinstance(value, list | tuple):
+        return list(value)
+    return [value] if value is not None else []
+
+
+def _validate_uploads(
+    uploads: list[UploadFile], quotes: list[UploadFile], quote_record_ids: list[str] | None
+) -> None:
     if not uploads or len(uploads) > 5 or len(quotes) > 5:
-        raise AppError(ErrorCode.VALIDATION, "请上传 1–5 份邀请书，报价清单最多 5 份", status_code=422)
+        raise AppError(
+            ErrorCode.VALIDATION, "请上传 1–5 份邀请书，报价清单最多 5 份", status_code=422
+        )
     if quotes and quote_record_ids:
         raise AppError(ErrorCode.VALIDATION, "报价清单与报价记录不能同时选择", status_code=422)
-    settings = get_settings()
-    max_ocr = max(0, int(settings.ocr_max_pages))
-    texts, results, paths = [], [], []
-    used = 0
+
+
+async def _read_invitation(uploads: list[UploadFile]) -> _Invitation:
+    """逐份校验正文，任何一份失败都阻断解析。全部通过后才发布合并正文和来源清单。"""
+    from api.services.tenders.invitation_attachment import save_sources
+
+    max_ocr = max(0, int(get_settings().ocr_max_pages))
+    texts: list[str] = []
+    paths: list[Path] = []
+    used = page_count = 0
+    capped = False
     for item in uploads:
         try:
             saved = await _save_invitation(item)
+            # 单文件沿用解析器默认设置，多文件共享本次请求的 OCR 额度。
             kwargs = {"ocr_budget": max(0, max_ocr - used)} if len(uploads) > 1 else {}
-            part = await extract_text_from_file(saved, ext=saved.suffix.lower().lstrip("."), **kwargs)
+            part = await extract_text_from_file(
+                saved, ext=saved.suffix.lower().lstrip("."), **kwargs
+            )
             text = (part.text or "").strip()
             if len(text) < 20:
                 raise ValueError("邀请书解析正文过短，请换可检索的 Word（.doc / .docx）")
         except Exception as exc:
-            raise AppError(ErrorCode.VALIDATION, f"邀请书《{item.filename}》解析失败：{exc}", status_code=422) from exc
+            raise AppError(
+                ErrorCode.VALIDATION, f"邀请书《{item.filename}》解析失败：{exc}", status_code=422
+            ) from exc
         paths.append(saved)
         texts.append(text)
-        results.append(part)
+        page_count += int(getattr(part, "page_count", 0) or 0)
         used += int(getattr(part, "ocr_pages", 0) or 0)
-    upload = uploads[0]
-    path = paths[0]
-    invitation = "\n\n".join(texts)
-    extracted = SimpleNamespace(text=invitation,
-        page_count=sum(int(getattr(r, "page_count", 0) or 0) for r in results),
-        ocr_pages=used, ocr_capped=(any(bool(getattr(r, "ocr_capped", False)) for r in results)
-            or (len(uploads) > 1 and used >= max_ocr)))
-    invitation_id = save_invitation_text(invitation, stem=path.stem)
-    from api.services.tenders.invitation_attachment import save_sources
-    save_sources(invitation_id, paths, [item.filename or "" for item in uploads], texts)
-    quote_path = None
-    quote_warnings, quote_names = [], []
-    merged_sheet = None
-    quote_upload = quotes[0] if quotes else None
-    if len(quotes) == 1:
-        try:
-            quote_path = await _save_upload(quotes[0])
-        except Exception as exc:
-            quote_warnings.append(f"报价清单《{quotes[0].filename}》已跳过：{exc}")
-    elif quotes:
-        from api.services.tenders.quote import merge_quote_files
-        quote_paths = []
-        for item in quotes:
-            try:
-                quote_paths.append((await _save_upload(item), item.filename or ""))
-            except Exception as exc:
-                quote_warnings.append(f"报价清单《{item.filename}》已跳过：{exc}")
-        merged_sheet, warnings, quote_names = merge_quote_files(quote_paths)
-        quote_warnings.extend(warnings)
-    if len(invitation) < 20:
-        hint = "邀请书解析正文过短，请换可检索的 Word（.doc / .docx）"
-        if extracted.ocr_capped:
-            hint += f"（已达 OCR 上限 {max_ocr} 页，可提高 OCR_MAX_PAGES 后重试）"
-        elif path.suffix.lower().lstrip(".") in {
-            "pdf",
-            "png",
-            "jpg",
-            "jpeg",
-            "webp",
-            "bmp",
-            "tif",
-            "tiff",
-        } and not extracted.ocr_pages:
-            hint += "。若为扫描件，请确认已配置 OCR"
-        raise AppError(ErrorCode.VALIDATION, hint, status_code=422)
+        capped = capped or bool(getattr(part, "ocr_capped", False))
 
-    kb_hits, kb_notes = await _recall_knowledge(db, invitation, kb_ids or [], bidder_name=(current.bidderName if current else ""))
-    if contains_foreign_bidder(invitation, (current.bidderName if current else "")):
-        kb_notes = [
-            "正文出现其他公司名称，请确认上传的是甲方邀请书/招标文件，而不是他人已填的投标书",
-            *kb_notes,
-        ]
-    playbooks = await load_history_playbooks(db, bidder_name=(current.bidderName if current else ""))
+    names = [item.filename for item in uploads]
+    text = "\n\n".join(texts)
+    invitation_id = save_invitation_text(text, stem=paths[0].stem)
+    save_sources(invitation_id, paths, [name or "" for name in names], texts)
+    return _Invitation(
+        names=names,
+        paths=paths,
+        text=text,
+        invitation_id=invitation_id,
+        page_count=page_count,
+        ocr_pages=used,
+        ocr_capped=capped or (len(uploads) > 1 and used >= max_ocr),
+        max_ocr=max_ocr,
+    )
+
+
+async def _prepare_quotes(uploads: list[UploadFile]) -> _Quotes:
+    """报价允许单份失败。单文件留到表单就绪后解析，多文件先按表头合并。"""
+    from api.services.tenders.quote import merge_quote_files
+
+    quotes = _Quotes(names=[item.filename for item in uploads], warnings=[])
+    saved = []
+    for item in uploads:
+        try:
+            saved.append((await _save_upload(item), item.filename or ""))
+        except Exception as exc:
+            quotes.warnings.append(f"报价清单《{item.filename}》已跳过：{exc}")
+    if len(uploads) > 1:
+        quotes.merged_sheet, warnings, quotes.merged_names = merge_quote_files(saved)
+        quotes.warnings.extend(warnings)
+    elif saved:
+        quotes.path = saved[0][0]
+    return quotes
+
+
+async def _extract_fields(
+    invitation: str, bidder_name: str, client: LLMClient, tracker: PerformanceTracker
+) -> dict[str, Any]:
+    """只发送本次邀请书原文和选定的投标人。资料名称在本地映射。"""
+    from api.services.tenders.extract_chunks_optimized import extract_chunks, split_invitation
+
+    system_prompt = (
+        get_prompt("extract_system_optimized")
+        + "\nReturn exact source material titles; catalog key mapping is performed locally "
+        "against the complete catalog. Never omit unknown materials."
+        "\nAlso return materialReviewComplete (boolean) and materialIntents (array). "
+        "Review ALL text for mandatory, conditional or implied submission requirements. "
+        "Each materialIntents item must have title, evidence (exact verbatim source clause), "
+        "section (source parent heading), optional key, condition and mode "
+        "(attachment/form/statement). Include unfamiliar materials. "
+        "Set materialReviewComplete=true only after reviewing this entire block. "
+        "These fields are required even when materialIntents is empty."
+        "\nBidder: " + bidder_name
+    )
+    with tracker.track("llm_extract"):
+        patch = await extract_chunks(
+            invitation,
+            client,
+            system_prompt,
+            lambda text: text,
+            parse_extract_payload,
+            enable_json_mode=True,
+        )
+        tracker.metrics.llm_chunk_count = len(split_invitation(invitation))
+    return patch
+
+
+async def _prepare_brief(
+    db: AsyncSession,
+    source: _Invitation,
+    current: BidBrief | None,
+    patch: dict[str, Any],
+    tracker: PerformanceTracker,
+    *,
+    persist_library: bool,
+    created_by: int | None,
+) -> tuple[BidBrief, list[str], InvitationMaterials]:
+    """项目事实按模型与原文规则合并，投标人资料只补同一公司尚未填写的字段。"""
     from api.services.tenders.library_kb import (
         catalog_placeholders,
         list_library_items,
-        performance_from_library,
         persist_parsed_materials,
     )
 
-    catalog = await catalog_placeholders(db)
-    catalog_rows = await list_library_items(db)
-    # ========== 性能追踪开始 ==========
-    tracker.set_context(len(invitation), upload.filename or "")
-
-    client = await build_llm_client(db, "fast")
-
-    from api.services.tenders.extract_chunks_optimized import extract_chunks, split_invitation
-    system_prompt = get_prompt("extract_system_optimized")
-    system_prompt += "\nReturn exact source material titles; catalog key mapping is performed locally against the complete catalog. Never omit unknown materials."
-    system_prompt += '\nAlso return materialReviewComplete (boolean) and materialIntents (array). Review ALL text for mandatory, conditional or implied submission requirements. Each materialIntents item must have title, evidence (exact verbatim source clause), section (source parent heading), optional key, condition and mode (attachment/form/statement). Include unfamiliar materials. Set materialReviewComplete=true only after reviewing this entire block. These fields are required even when materialIntents is empty.'
-    system_prompt += "\nBidder: " + (current.bidderName if current else "")
-    with tracker.track("llm_extract"):
-        patch = await extract_chunks(invitation, client, system_prompt, lambda text: text,
-                                     parse_extract_payload, enable_json_mode=True)
-        tracker.metrics.llm_chunk_count = len(split_invitation(invitation))
-    # ========== 一次性预解析文档结构 ==========
-    from api.services.tenders.document_parser import parse_document_structure
-    with tracker.track("document_parse"):
-        doc_structure = parse_document_structure(invitation)
-
     brief, filled = apply_extract_patch(current or default_brief(), patch)
-    brief = apply_invite_letter_fields(brief, invitation, file_name=upload.filename or "")
-    brief.invitationId = invitation_id
+    brief = apply_invite_letter_fields(brief, source.text, file_name=source.names[0] or "")
+    brief.invitationId = source.invitation_id
     brief.bidTableImportId = ""
 
-    # ========== 并行化独立DB查询 ==========
+    # 同一 AsyncSession 上的查询必须串行执行。模型返回后重新获取当前资料库。
     with tracker.track("db_query"):
-        # 批量执行独立查询
-        import asyncio
-        # AsyncSession is mutable transaction state and cannot be shared by
-        # concurrently executing queries.
         company_profile = await latest_company_profile(db, bidder_name=brief.bidderName)
         catalog = await catalog_placeholders(db)
         catalog_rows = await list_library_items(db)
@@ -795,84 +886,54 @@ async def parse_invitation(
     if persist_library:
         with tracker.track("db_query"):
             extras = await persist_parsed_materials(db, extras, created_by=created_by)
-            # Re-fetch catalog after persist (may have new items)
+            # 兼容资料规范化后的 key，同时保留处理前的真实文件数量。
             catalog = await catalog_placeholders(db)
 
     created_keys = [item.key for item in extras if item.key and item.key not in before_keys]
-    has_agent = bool(brief.authEnabled)
-
-    # First materials pass
-    with tracker.track("materials_match"):
-        required_keys, include_keys = this_bid_keys(
-            extra=extras,
-            catalog=catalog,
-            required_keys=[item.key for item in extras],
-            include_keys=None,
-            has_agent=has_agent,
-        )
-    from api.services.tenders.format_rules import (
-        extract_document_format,
-        extract_tender_no,
-        format_brief_notes,
+    materials = InvitationMaterials(
+        catalog, catalog_rows, extras, created_keys, bool(brief.authEnabled)
     )
+    return brief, filled, materials
+
+
+def _apply_local_rules(
+    brief: BidBrief,
+    source: _Invitation,
+    patch: dict[str, Any],
+    structure: DocumentStructure,
+    filled: list[str],
+    tracker: PerformanceTracker,
+) -> tuple[list[OutlineItem], list[str]]:
+    """同一份文档结构用于编号和条款。原文中的否决项单独提取，避免去粘连时丢失。"""
     from api.services.tenders.classifier import (
         apply_bid_requirements,
-        bind_requirements,
-        biz_clause_filled,
         extract_requirements,
         extract_veto_requirements,
         merge_veto_requirements,
     )
-    from api.services.tenders.outline import (
-        choose_layout_mode,
-        extract_auth_need,
-        extract_outline,
-        has_invite_format_chapter,
-        hydrate_tech_excerpts,
-        unmash_invitation_text,
+    from api.services.tenders.document_parser import (
+        extract_tender_no_from_structure,
+        unmash_text_from_structure,
     )
+    from api.services.tenders.format_rules import extract_document_format, extract_tender_no
     from api.services.tenders.performance import (
         extract_performance_requirement,
-        format_requirement,
         merge_performance_requirement,
-        pad_performance_placeholders,
-        performance_match_issues,
         requirement_from_payload,
     )
 
-    # ========== 本地规则处理（使用预解析结构） ==========
+    invitation = source.text
     with tracker.track("outline_extract"):
-        if path.suffix.lower() == '.docx':
-            from api.services.tenders.native_format import word_format_section
-
-            native_chapter, native_section = word_format_section(path, include_table_text=False)
-            parsed_chapter, outline_items = extract_outline(native_section)
-            chapter = native_chapter or parsed_chapter
-        else:
-            chapter, outline_items = extract_outline(invitation)
-        brief.authNeed = extract_auth_need(invitation, outline_items)
-
-    brief.authEnabled = bool(brief.authEnabled)
-    brief.layoutMode = choose_layout_mode(chapter, outline_items)
-    brief.requirementsDriven = False
-    brief.formatConfirmed = False
-    brief.outlineChapter = chapter
-    brief.outlineItems = hydrate_tech_excerpts(outline_items)
-
+        outline_items = read_outline(brief, source.path, invitation)
     with tracker.track("format_extract"):
         brief.documentFormat = extract_document_format(invitation)
-        # Use cached tender_no from structure
-        from api.services.tenders.document_parser import extract_tender_no_from_structure
-        tender_no = extract_tender_no_from_structure(doc_structure)
-        if not tender_no:
-            tender_no = extract_tender_no(invitation)  # Fallback
+        tender_no = extract_tender_no_from_structure(structure) or extract_tender_no(invitation)
     if tender_no and not _missing_project_fact(tender_no) and _missing_project_fact(brief.tenderNo):
         brief.tenderNo = tender_no
     for key in ("projectName", "tenderer", "tenderNo", "bidContent"):
         if str(getattr(brief, key, "") or "").strip() and key not in filled:
             filled.append(key)
 
-    # Performance requirement extraction
     with tracker.track("performance_extract"):
         brief.performanceRequirement = merge_performance_requirement(
             extract_performance_requirement(invitation),
@@ -880,10 +941,8 @@ async def parse_invitation(
             invitation=invitation,
         )
 
-    # Requirements extraction - use unmashed text from structure
     with tracker.track("requirements_extract"):
-        from api.services.tenders.document_parser import unmash_text_from_structure
-        unmashed_text = unmash_text_from_structure(doc_structure)
+        unmashed_text = unmash_text_from_structure(structure)
         req_notes = apply_bid_requirements(
             brief,
             merge_veto_requirements(
@@ -891,33 +950,58 @@ async def parse_invitation(
                 extract_veto_requirements(invitation),
             ),
         )
-    brief.extraPlaceholders = extras
-    brief.requiredSlotKeys = [slot.key for slot in extras if slot.key]
-    brief.includeSlotKeys = list(brief.requiredSlotKeys)
-    brief.includePlaceholders = False
+    return outline_items, req_notes
 
+
+async def _apply_quotes(
+    db: AsyncSession,
+    brief: BidBrief,
+    source: _Invitation,
+    quotes: _Quotes,
+    patch: dict[str, Any],
+    filled: list[str],
+    tracker: PerformanceTracker,
+    *,
+    created_by: int | None,
+    quote_record_ids: list[str] | None,
+) -> tuple[BidBrief, list[str]]:
+    """报价仅取本次文件或当前用户选择的记录，缺失时由 _merge_quote 清除旧清单。"""
     with tracker.track("db_query"):
         quote_record_sheet = await _quote_record_sheet(db, created_by, quote_record_ids)
 
     quote_note, brief, quote_filled = _merge_quote(
         brief,
         patch,
-        invitation,
-        path,
-        quote_path,
+        source.text,
+        source.path,
+        quotes.path,
         record_sheet=quote_record_sheet,
-        **({"file_sheet": merged_sheet} if quotes and len(quotes) > 1 else {}),
-        source_name=quote_upload.filename if quote_upload is not None else '',
+        file_sheet=quotes.merged_sheet,
+        source_name=quotes.first_name if quotes.names else "",
     )
     if quote_filled:
-        filled = [*filled, "quoteLines"]
+        filled.append("quoteLines")
         if "bidPriceYuan" not in filled and brief.bidPriceYuan > 0:
             filled.append("bidPriceYuan")
+    return brief, quote_note
+
+
+async def _supplement_format(
+    db: AsyncSession,
+    brief: BidBrief,
+    invitation: str,
+    outline_items: list[OutlineItem],
+    kb_ids: list[str],
+    kb_hits: list[dict[str, Any]],
+    tracker: PerformanceTracker,
+) -> tuple[list[OutlineItem], list[str]]:
+    """先采用本标表头，缺少格式章时才检索知识库的格式建议。"""
+    from api.services.tenders.outline import has_invite_format_chapter
     from api.services.tenders.tables import apply_format_table_headers
 
-    header_notes = apply_format_table_headers(brief)
-    kb_fmt_notes: list[str] = []
-    if (kb_ids or []) and not has_invite_format_chapter(chapter):
+    chapter = brief.outlineChapter
+    notes = apply_format_table_headers(brief)
+    if kb_ids and not has_invite_format_chapter(chapter):
         with tracker.track("kb_recall"):
             fmt_hits, fmt_err = await _recall_knowledge(
                 db,
@@ -927,13 +1011,29 @@ async def parse_invitation(
                 quiet=True,
                 bidder_name=brief.bidderName,
             )
-        kb_fmt_notes.extend(fmt_err)
-        kb_fmt_notes.extend(apply_kb_format_suggestions(brief, chapter, fmt_hits or kb_hits))
+        notes.extend(fmt_err)
+        notes.extend(apply_kb_format_suggestions(brief, chapter, fmt_hits or kb_hits))
         outline_items = list(brief.outlineItems or [])
+    return outline_items, notes
 
-    # Parallel DB queries for performance library
+
+async def _supplement_performance(
+    db: AsyncSession, brief: BidBrief, filled: list[str], tracker: PerformanceTracker
+) -> list[str]:
+    """先按本标门槛筛选公司业绩，再补齐待填行并说明未满足的条件。"""
+    from api.services.tenders.library_kb import performance_from_library
+    from api.services.tenders.performance import (
+        format_requirement,
+        pad_performance_placeholders,
+        performance_match_issues,
+    )
+
     with tracker.track("db_query"):
-        lib_perf = await performance_from_library(db, extract_missing=False, bidder_name=brief.bidderName) if brief.bidderName else []
+        lib_perf = (
+            await performance_from_library(db, extract_missing=False, bidder_name=brief.bidderName)
+            if brief.bidderName
+            else []
+        )
     if lib_perf or brief.performanceLines:
         brief.performanceLines = merge_performance_lines(
             brief.performanceLines,
@@ -945,54 +1045,9 @@ async def parse_invitation(
         brief.performanceRequirement,
     )
     if brief.performanceLines and "performanceLines" not in filled:
-        filled = [*filled, "performanceLines"]
+        filled.append("performanceLines")
 
-    # Materials matching - track separately
-    with tracker.track("materials_match"):
-        # Outline/requirements are now available; an earlier LLM-only material list
-        # must not keep the matching library keys out of this bid.
-        required_keys, include_keys = this_bid_keys(
-            extra=extras, catalog=catalog, required_keys=required_keys, include_keys=include_keys,
-            has_agent=has_agent, outline_items=brief.outlineItems,
-            requirements=brief.bidRequirements, source_text=invitation,
-            material_demands=brief.materialDemands,
-        )
-        brief.requiredSlotKeys, brief.includeSlotKeys = required_keys, include_keys
-        slots = collect_slots(extras, catalog=catalog, include_keys=include_keys,
-                              outline_items=brief.outlineItems)
-
-    # catalog_rows already loaded at start, reuse it
-    file_counts = {
-        str(row.get("key") or ""): int(row.get("fileCount") or 0)
-        for row in catalog_rows
-        if row.get("key")
-    }
-    brief.bidRequirements = bind_requirements(
-        brief.bidRequirements,
-        catalog=catalog,
-        file_counts=file_counts,
-        outline_items=brief.outlineItems,
-        performance_lines=brief.performanceLines,
-        deviation_lines=brief.deviationLines,
-        layout_mode=brief.layoutMode,
-        biz_filled=biz_clause_filled(brief),
-    )
-    from api.services.tenders.match import attachment_match_notes, build_attachment_match
-
-    attachment_match = build_attachment_match(
-        catalog_rows,
-        required_keys=required_keys,
-        include_keys=include_keys,
-        created_keys=created_keys,
-    )
-    notes = [
-        *kb_notes,
-        *notes_from_payload(patch),
-        *quote_note,
-        *header_notes,
-        *kb_fmt_notes,
-        *req_notes,
-    ]
+    notes: list[str] = []
     req_label = format_requirement(brief.performanceRequirement)
     if lib_perf:
         selected = sum(1 for row in brief.performanceLines if getattr(row, "includeInBid", True))
@@ -1002,160 +1057,228 @@ async def parse_invitation(
                 "不符项仍在表中可勾选。资料库原件未改。"
             )
         else:
-            notes.append("类似业绩已从资料库合同/发票识别；未抽出本标门槛，表中业绩均列入本标，可自行勾选。")
+            notes.append(
+                "类似业绩已从资料库合同/发票识别；未抽出本标门槛，表中业绩均列入本标，可自行勾选。"
+            )
     if req_label:
         notes.append(f"招标业绩要求：{req_label}")
         notes.extend(performance_match_issues(brief.performanceLines, brief.performanceRequirement))
     else:
         notes.append("未从招标书抽出类似业绩门槛（同类/金额/数量），表中业绩仅供核对，未按本标筛选")
-    if extracted.ocr_capped:
+    return notes
+
+
+def _field_notes(source: _Invitation, filled: list[str], notes: list[str]) -> list[str]:
+    """前端按顺序展示提示，回填摘要和 OCR 限额优先。"""
+    max_ocr = source.max_ocr
+    if source.ocr_capped:
         notes.insert(
             0,
-            f"上传文件合计 {extracted.page_count or '?'} 页，OCR 已达上限 {max_ocr} 页"
-            f"（实际识别 {extracted.ocr_pages} 页）。未识别页未进入抽取，可提高 OCR_MAX_PAGES 后重试。",
+            f"上传文件合计 {source.page_count or '?'} 页，OCR 已达上限 {max_ocr} 页"
+            f"（实际识别 {source.ocr_pages} 页）。未识别页未进入抽取，"
+            "可提高 OCR_MAX_PAGES 后重试。",
         )
-    elif extracted.ocr_pages:
-        notes.insert(0, f"邀请书已 OCR {extracted.ocr_pages} 页（共 {extracted.page_count or extracted.ocr_pages} 页）")
+    elif source.ocr_pages:
+        notes.insert(
+            0,
+            f"邀请书已 OCR {source.ocr_pages} 页（共 {source.page_count or source.ocr_pages} 页）",
+        )
     if not filled:
         notes.append("模型未抽出可写入表单的字段，请核对邀请书是否为可选中的文字稿，并手工填写")
     else:
         notes.insert(0, "已根据邀请书回填：" + "、".join(_label(k) for k in filled))
-    notes.extend(attachment_match_notes(attachment_match))
-    fmt_note = ""
-    if brief.layoutMode == "outline" and path.suffix.lower() == ".docx":
-        from api.services.tenders.pdf_format import prepare_word_format_docx
+    return notes
 
-        from api.services.tenders.invitation_attachment import format_source
-        fmt_note = await asyncio.to_thread(prepare_word_format_docx, format_source(paths), invitation_id)
-    elif brief.layoutMode == "outline" and path.suffix.lower() == ".pdf":
-        fmt_note = "格式章只从 Word 原件截取，请将招标文件另存为 .docx 后重新上传"
-    if fmt_note:
-        notes.append(fmt_note)
-        src = tender_invitations_dir() / f"{invitation_id}.format.docx"
-        if src.is_file():
-            import shutil
 
-            from api.services.tenders.assets import tenders_output_dir
+async def _finish_brief(
+    db: AsyncSession,
+    brief: BidBrief,
+    source: _Invitation,
+    quotes: _Quotes,
+    notes: list[str],
+    tracker: PerformanceTracker,
+    *,
+    volume_locked: bool,
+) -> tuple[BidBrief, dict[str, str]]:
+    """分册建议不得覆盖用户锁定的卷别，代理人仅作为下一步选择提示。"""
+    from api.services.tenders.classifier import apply_volume_binding
+    from api.services.tenders.format_rules import format_brief_notes
+    from api.services.tenders.library_kb import legal_persons_from_library
 
-            dest = tenders_output_dir() / src.name
-            await asyncio.to_thread(shutil.copyfile, src, dest)
-            notes.append(f"格式章空白稿已保存，可预览：{dest.name}")
-    if outline_items:
-        copied = sum(1 for item in outline_items if (item.body or "").strip())
-        if brief.layoutMode == "outline":
-            notes.append(
-                f"已抽出组卷大纲 {len(outline_items)} 条"
-                + (f"（{chapter}）" if chapter else "")
-                + f"，将按大纲组卷；已复制空白稿 {copied} 节，承诺函只填单位和日期"
-            )
-        else:
-            notes.append(
-                f"已抽出组卷大纲 {len(outline_items)} 条"
-                + (f"（{chapter}）" if chapter else "")
-                + "，本标仍用公司固定模板；可在组卷大纲中改为按本标招标书组卷"
-            )
-    else:
-        notes.append("未从招标书抽出「投标/响应文件格式」章节，生成仍用公司固定模板")
-    from api.services.tenders.requirement_bid import prepare_requirements_bid
-
-    requirement_notes = prepare_requirements_bid(brief, text=invitation)
-    from api.services.tenders.material_intents import recognize_material_demands
-
-    with tracker.track("material_review"):
-        notes.extend(await recognize_material_demands(
-            brief,catalog=catalog,text=invitation,source_path=path,client=client,db=db,persist_source=True,semantic_payload=patch))
-    extras = brief.extraPlaceholders
-    required_keys = list(brief.requiredSlotKeys)
-    include_keys = list(brief.includeSlotKeys)
-    existing_catalog_keys = {str(row.get('key') or '') for row in catalog_rows}
-    catalog_rows.extend({'key':slot.key,'title':slot.title,'hint':slot.hint,'fileCount':0}
-        for slot in extras if slot.key not in existing_catalog_keys)
-    # Requirements synthesis (or recovery of auto-numbered native headings) can
-    # add sections after the first matching pass. Return keys for the final outline.
-    required_keys, include_keys = this_bid_keys(
-        extra=extras, catalog=catalog, required_keys=required_keys, include_keys=include_keys,
-        has_agent=has_agent, outline_items=brief.outlineItems,
-        requirements=brief.bidRequirements, source_text=invitation,
-        material_demands=brief.materialDemands,
-    )
-    brief.requiredSlotKeys, brief.includeSlotKeys = required_keys, include_keys
-    slots = collect_slots(extras, catalog=catalog, include_keys=include_keys,
-                          outline_items=brief.outlineItems)
-    previous_match_notes = set(attachment_match_notes(attachment_match))
-    attachment_match = build_attachment_match(
-        catalog_rows, required_keys=required_keys, include_keys=include_keys,
-        created_keys=created_keys,
-    )
-    notes = [note for note in notes if note not in previous_match_notes]
-    notes.extend(attachment_match_notes(attachment_match))
-    if brief.requirementsDriven:
-        notes = [note for note in notes if '公司固定模板' not in note
-                 and '承诺函只填单位和日期' not in note]
-        notes.extend(requirement_notes)
-        brief.bidRequirements = bind_requirements(
-            brief.bidRequirements, catalog=catalog, file_counts=file_counts,
-            outline_items=brief.outlineItems, performance_lines=brief.performanceLines,
-            deviation_lines=brief.deviationLines, layout_mode=brief.layoutMode,
-            biz_filled=biz_clause_filled(brief),
-        )
     if brief.authNeed == "required":
         notes.append("招标书写了须授权委托；默认法人自签，要用委托人请打开「启用授权委托」")
     elif brief.authNeed == "optional":
         notes.append("招标书有授权委托书格式；未打开「启用授权委托」则跳过该页")
-    from api.services.tenders.library_kb import legal_persons_from_library
 
     with tracker.track("db_query"):
         persons = await legal_persons_from_library(db, extract_missing=True)
     if len(persons) > 1:
         names = "、".join((item.get("name") or item.get("idNo") or "") for item in persons[:6])
         notes.append(
-            f"资料库有 {len(persons)} 位法定代表人（{names}），请在下一步下拉选择本标使用的人和身份证"
+            f"资料库有 {len(persons)} 位法定代表人（{names}），"
+            "请在下一步下拉选择本标使用的人和身份证"
         )
     elif len(persons) == 1:
         who = persons[0].get("name") or persons[0].get("idNo") or ""
         notes.append(f"资料库已识别法定代表人 {who}，下一步可核对；生成时只贴这一人的身份证正反面")
     notes.extend(format_brief_notes(brief.documentFormat))
-    from api.services.tenders.classifier import apply_volume_binding
 
-    brief = apply_volume_binding(brief, invitation, keep_volume=volume_locked)
+    brief = apply_volume_binding(brief, source.text, keep_volume=volume_locked)
     if (brief.volumeNote or "").strip():
         notes.append(brief.volumeNote)
 
-    notes.extend(quote_warnings)
-    if len(quotes) > 1 and merged_sheet is not None:
-        notes.append(f"已合并 {len(quote_names)} 份报价清单（主文件：{quote_names[0]}）")
-    if len(uploads) > 1:
-        notes.append(f"已合并 {len(uploads)} 份文件（主文件：{upload.filename}）")
-    preview = invitation[:1200] + ("…" if len(invitation) > 1200 else "")
+    notes.extend(quotes.warnings)
+    if quotes.merged_sheet is not None:
+        notes.append(
+            f"已合并 {len(quotes.merged_names)} 份报价清单（主文件：{quotes.merged_names[0]}）"
+        )
+    if len(source.names) > 1:
+        notes.append(f"已合并 {len(source.names)} 份文件（主文件：{source.names[0]}）")
 
     with tracker.track("db_query"):
         agent_hint = await latest_agent_profile(db, bidder_name=brief.bidderName)
+    return brief, agent_hint
 
-    # ========== 性能追踪结束 ==========
-    tracker.finish_total()
-    tracker.log_summary()
 
+def _parse_result(
+    brief: BidBrief,
+    source: _Invitation,
+    quotes: _Quotes,
+    filled: list[str],
+    reviewed: ReviewedMaterials,
+    kb_hits: list[dict[str, Any]],
+    agent_hint: dict[str, str],
+) -> dict[str, Any]:
+    """保持通用版和工作台共用的返回字段，以及预览长度和文件名回退规则。"""
+    invitation = source.text
+    preview = invitation[:1200] + ("…" if len(invitation) > 1200 else "")
     return {
         "brief": brief.model_dump(),
         "filledKeys": filled,
-        "notes": notes,
-        "placeholders": [item.model_dump() for item in slots],
-        "requiredSlotKeys": required_keys,
-        "includeSlotKeys": include_keys,
-        "attachmentMatch": attachment_match,
-        "fileNames": [item.filename for item in uploads],
-        "quoteFileNames": [item.filename for item in quotes],
-        "fileName": upload.filename or path.name,
-        "quoteFileName": (quote_upload.filename if quote_upload is not None else None),
+        "notes": reviewed.notes,
+        "placeholders": [item.model_dump() for item in reviewed.slots],
+        "requiredSlotKeys": brief.requiredSlotKeys,
+        "includeSlotKeys": brief.includeSlotKeys,
+        "attachmentMatch": reviewed.attachment_match,
+        "fileNames": source.names,
+        "quoteFileNames": quotes.names,
+        "fileName": source.names[0] or source.path.name,
+        "quoteFileName": quotes.first_name,
         "charCount": len(invitation),
-        "pageCount": int(extracted.page_count or 0),
-        "ocrPages": int(extracted.ocr_pages or 0),
-        "ocrCapped": bool(extracted.ocr_capped),
-        "ocrMaxPages": max_ocr,
+        "pageCount": source.page_count,
+        "ocrPages": source.ocr_pages,
+        "ocrCapped": source.ocr_capped,
+        "ocrMaxPages": source.max_ocr,
         "preview": preview,
         "knowledgeHits": kb_hits,
         "agentHint": agent_hint,
     }
+
+
+async def parse_invitation(
+    db: AsyncSession,
+    upload: UploadFile | list[UploadFile],
+    *,
+    kb_ids: list[str] | None = None,
+    current: BidBrief | None = None,
+    quote_upload: UploadFile | list[UploadFile] | None = None,
+    quote_record_ids: list[str] | None = None,
+    created_by: int | None = None,
+    persist_library: bool = True,
+    volume_locked: bool = False,
+) -> dict[str, Any]:
+    """解析一次上传。文件、项目字段、格式和资料按依赖顺序处理，最后统一返回。"""
+    from api.services.tenders.document_parser import parse_document_structure
+    from api.services.tenders.library_kb import catalog_placeholders
+
+    tracker = PerformanceTracker()
+    tracker.start_total()
+    uploads, quote_uploads = _uploads(upload), _uploads(quote_upload)
+    _validate_uploads(uploads, quote_uploads, quote_record_ids)
+    source = await _read_invitation(uploads)
+    quotes = await _prepare_quotes(quote_uploads)
+
+    bidder_name = current.bidderName if current else ""
+    kb_hits, kb_notes = await _recall_knowledge(
+        db, source.text, kb_ids or [], bidder_name=bidder_name
+    )
+    if contains_foreign_bidder(source.text, bidder_name):
+        kb_notes = [
+            "正文出现其他公司名称，请确认上传的是甲方邀请书/招标文件，而不是他人已填的投标书",
+            *kb_notes,
+        ]
+
+    # 首次访问目录可能初始化资料库。保留在调用模型之前，避免失败后才发现资料不可用。
+    await catalog_placeholders(db)
+    tracker.set_context(len(source.text), source.names[0] or "")
+    client = await build_llm_client(db, "fast")
+    patch = await _extract_fields(source.text, bidder_name, client, tracker)
+    with tracker.track("document_parse"):
+        structure = parse_document_structure(source.text)
+
+    brief, filled, materials = await _prepare_brief(
+        db,
+        source,
+        current,
+        patch,
+        tracker,
+        persist_library=persist_library,
+        created_by=created_by,
+    )
+    outline, req_notes = _apply_local_rules(brief, source, patch, structure, filled, tracker)
+    materials.apply_candidates(brief)
+
+    brief, quote_notes = await _apply_quotes(
+        db,
+        brief,
+        source,
+        quotes,
+        patch,
+        filled,
+        tracker,
+        created_by=created_by,
+        quote_record_ids=quote_record_ids,
+    )
+    outline, format_notes = await _supplement_format(
+        db, brief, source.text, outline, kb_ids or [], kb_hits, tracker
+    )
+    performance_notes = await _supplement_performance(db, brief, filled, tracker)
+    with tracker.track("materials_match"):
+        previous_notes = materials.bind_candidates(brief, source.text)
+
+    notes = _field_notes(
+        source,
+        filled,
+        [
+            *kb_notes,
+            *notes_from_payload(patch),
+            *quote_notes,
+            *format_notes,
+            *req_notes,
+            *performance_notes,
+        ],
+    )
+    notes.extend(await prepare_format_preview(brief, source.paths))
+    notes.extend(outline_notes(brief, outline))
+
+    reviewed = await review_materials(
+        db,
+        brief,
+        materials,
+        text=source.text,
+        path=source.path,
+        client=client,
+        patch=patch,
+        previous_notes=previous_notes,
+        notes=notes,
+        tracker=tracker,
+    )
+    brief, agent_hint = await _finish_brief(
+        db, brief, source, quotes, reviewed.notes, tracker, volume_locked=volume_locked
+    )
+    tracker.finish_total()
+    tracker.log_summary()
+    return _parse_result(brief, source, quotes, filled, reviewed, kb_hits, agent_hint)
 
 
 def _label(key: str) -> str:
@@ -1213,11 +1336,13 @@ def _user_prompt(
     kb_hits: list[dict[str, Any]],
     catalog_rows: list[dict[str, Any]] | None = None,
     playbooks: list | None = None,
-    *, bidder_name: str = "",
+    *,
+    bidder_name: str = "",
 ) -> str:
     body = invitation
     parts = [
-        f"投标人（以本次 brief 的 bidderName 为准，不得从招标范例替换）：{bidder_name or '【待补充】'}",
+        "投标人（以本次 brief 的 bidderName 为准，不得从招标范例替换）："
+        f"{bidder_name or '【待补充】'}",
         "请阅读邀请书正文并抽出 JSON。",
         "",
         "【邀请书正文】",
@@ -1270,7 +1395,7 @@ def apply_kb_format_suggestions(
     from api.services.tenders.tables import extract_dev_headers, extract_quote_headers
 
     if has_invite_format_chapter(chapter):
-        brief.layoutMode = 'outline'
+        brief.layoutMode = "outline"
         brief.requirementsDriven = False
         return []
     parts: list[str] = []
@@ -1327,63 +1452,6 @@ def apply_kb_format_suggestions(
     return notes
 
 
-async def _recall_knowledge(
-    db: AsyncSession,
-    invitation: str,
-    kb_ids: list[str],
-    *,
-    query: str | None = None,
-    quiet: bool = False,
-    bidder_name: str = "",
-) -> tuple[list[dict[str, Any]], list[str]]:
-    notes: list[str] = []
-    ids = [x.strip() for x in kb_ids if str(x).strip()]
-    if not ids:
-        return [], notes
-    q = (query or "").strip() or (" ".join(invitation.split())[:240] + _KB_QUAL_TAIL)
-    try:
-        docs = await search_knowledge_docs(db, query=q, top_k=3, kb_ids=ids, max_drawings=0)
-    except AppError as exc:
-        notes.append(f"知识库未检索：{exc.msg}。已仅根据邀请书抽取")
-        return [], notes
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("tender kb search failed: %s", exc)
-        detail = str(exc)
-        if "unauthorized" in detail.lower() or "401" in detail:
-            notes.append("知识库检索鉴权失败（Embedding 或向量库密钥）。已仅根据邀请书抽取")
-        else:
-            notes.append("知识库检索失败，已仅根据邀请书抽取")
-        return [], notes
-
-    kept: list[dict[str, Any]] = []
-    skipped = 0
-    used = 0
-    for doc in docs:
-        content = str(doc.get("content") or "")
-        if should_skip_kb_retrieval(
-            name=str(doc.get("name") or ""),
-            bidder_name=bidder_name,
-            content=content,
-            tags=doc.get("tags") if isinstance(doc.get("tags"), list) else None,
-        ):
-            skipped += 1
-            continue
-        clip = content[:2000]
-        used += len(clip)
-        if used > _KB_MAX_CHARS:
-            break
-        kept.append({"name": doc.get("name"), "docId": doc.get("doc_id"), "content": clip, "tags": doc.get("tags") or []})
-    if skipped:
-        notes.append(f"已忽略 {skipped} 篇疑似投标书或其他公司材料的知识库文档")
-    if quiet:
-        return kept, notes
-    if kept:
-        notes.append("已结合知识库 " + "、".join(str(x.get("name") or "资料") for x in kept))
-    elif ids:
-        notes.append("所选知识库没有可用摘录，已仅根据邀请书抽取")
-    return kept, notes
-
-
 def _merge_quote(
     brief: BidBrief,
     patch: dict[str, Any],
@@ -1391,12 +1459,13 @@ def _merge_quote(
     invite_path,
     quote_path,
     record_sheet=None,
-    source_name: str = '',
+    source_name: str = "",
     file_sheet=None,
 ) -> tuple[list[str], BidBrief, bool]:
     del patch, invitation, invite_path
     notes: list[str] = []
     from api.services.tenders.quote import quote_source_notes
+
     sheet = file_sheet
     if sheet is None and quote_path is not None:
         try:
@@ -1408,14 +1477,18 @@ def _merge_quote(
         sheet = record_sheet
         source = "record"
     if sheet is None and quote_path is not None:
-        notes.append(f"报价清单《{source_name or Path(quote_path).name}》未能按表格解析，已跳过，生成时不填写报价分项。")
+        notes.append(
+            f"报价清单《{source_name or Path(quote_path).name}》未能按表格解析，"
+            "已跳过，生成时不填写报价分项。"
+        )
     if sheet is None:
         if quote_path is None:
             notes.append("未上传报价清单，生成时不填写报价分项。未采用模型或历史投标书中的台数。")
-        if (brief.quoteAutoPrice
-                and float(brief.bidPriceYuan or 0) == float(brief.quoteSourceIncTax)):
+        if brief.quoteAutoPrice and float(brief.bidPriceYuan or 0) == float(
+            brief.quoteSourceIncTax
+        ):
             brief.bidPriceYuan = 0
-            notes.append('已清空上次清单自动填入的总价，避免沿用其他项目报价')
+            notes.append("已清空上次清单自动填入的总价，避免沿用其他项目报价")
         if brief.quoteLines:
             data = brief.model_dump()
             data["quoteLines"] = []
@@ -1423,28 +1496,37 @@ def _merge_quote(
             data["quoteSourceIncTax"] = 0
             brief = BidBrief.model_validate(data)
             notes.append("已清空上次表单里的分项，避免沿用其他项目工程量")
-        brief.quoteTitle = ''
-        brief.quoteSource = ''
+        brief.quoteTitle = ""
+        brief.quoteSource = ""
         brief.quoteSourceIncTax = 0
         brief.quoteHeaders = []
         brief.quoteRoles = []
-        brief.quoteSourceName = source_name or ''
-        brief.quoteSourceTitle = ''
+        brief.quoteSourceName = source_name or ""
+        brief.quoteSourceTitle = ""
         brief.quoteSourceProjects = []
-        brief.quoteMatchStatus = ''
-        brief.quoteMatchNote = ''
+        brief.quoteMatchStatus = ""
+        brief.quoteMatchNote = ""
         brief.quoteAutoPrice = False
         return notes, brief, False
     before = float(brief.bidPriceYuan or 0)
-    brief = attach_sheet(brief, sheet, source=source,
-                         source_name=source_name or (Path(quote_path).name if quote_path else '报价记录'))
+    brief = attach_sheet(
+        brief,
+        sheet,
+        source=source,
+        source_name=source_name or (Path(quote_path).name if quote_path else "报价记录"),
+    )
     notes.extend(quote_source_notes(brief))
-    if brief.quoteMatchStatus == 'unmatched':
+    if brief.quoteMatchStatus == "unmatched":
         return notes, brief, False
     if source == "record":
-        notes.append(f"已引用报价记录分项 {len(sheet.lines)} 项（《{sheet.title}》，清单含税 {sheet.total_inc_tax}）")
+        notes.append(
+            f"已引用报价记录分项 {len(sheet.lines)} 项"
+            f"（《{sheet.title}》，清单含税 {sheet.total_inc_tax}）"
+        )
     else:
-        notes.append(f"已解析分项 {len(sheet.lines)} 项（《{sheet.title}》，清单含税 {sheet.total_inc_tax}）")
+        notes.append(
+            f"已解析分项 {len(sheet.lines)} 项（《{sheet.title}》，清单含税 {sheet.total_inc_tax}）"
+        )
     if before <= 0 and brief.bidPriceYuan > 0:
         notes.append("投标总价已按清单含税合计填入，可按二次报价再改")
     return notes, brief, True
@@ -1457,12 +1539,13 @@ def invitation_word_ext(filename: str | None) -> str:
     name = (filename or "").replace("\\", "/").split("/")[-1].strip()
     ext = Path(name).suffix.lower()
     if ext not in _INVITE_WORD:
-        raise AppError(ErrorCode.VALIDATION, f"《{filename}》投标邀请书只支持 .doc 和 .docx", status_code=422)
+        raise AppError(
+            ErrorCode.VALIDATION, f"《{filename}》投标邀请书只支持 .doc 和 .docx", status_code=422
+        )
     return ext
 
 
 async def _dump_upload(upload: UploadFile, dest: Path) -> None:
-    settings = get_settings()
     max_bytes = 200 * 1024 * 1024
     size = 0
     try:
@@ -1529,7 +1612,9 @@ def parse_kb_ids(raw: str | None) -> list[str]:
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise AppError(ErrorCode.VALIDATION, "kbIds 必须是 JSON 数组或逗号分隔", status_code=422) from exc
+            raise AppError(
+                ErrorCode.VALIDATION, "kbIds 必须是 JSON 数组或逗号分隔", status_code=422
+            ) from exc
         if not isinstance(data, list):
             raise AppError(ErrorCode.VALIDATION, "kbIds 必须是 JSON 数组", status_code=422)
         return [str(x).strip() for x in data if str(x).strip()]

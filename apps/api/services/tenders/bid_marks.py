@@ -9,6 +9,11 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.services.tenders import record_access
+from api.services.tenders.history_chapters import TECH_BID_TAG, prepare_chapters, resolve_chapters
+from api.services.tenders.history_source import archive_state, brief_of, files_of, source_chapters
+from api.services.tenders.history_text import HIST_BASE_ID, sanitize_text
+from api.services.tenders.record_policy import assert_owner_or_admin
 from common.errors import AppError, ErrorCode
 from db.models.tender import TenderApprovalLog, TenderBidMark, TenderRecord
 
@@ -121,7 +126,7 @@ def _doc_id(value: str | None) -> str | None:
 def _chapter_title(tags: list) -> str:
     for tag in tags or []:
         text = str(tag).strip()
-        if not text or text == "tech_bid":
+        if not text or text == TECH_BID_TAG:
             continue
         if text.startswith(("record:", "volume:", "outcome:")):
             continue
@@ -173,13 +178,10 @@ def _clean_note(note: str, brief) -> str:
     text = (note or "").strip()
     if not text or brief is None:
         return text[:500]
-    from api.services.tenders.bid_archive import sanitize_text
-
     return sanitize_text(text, brief).strip()[:500]
 
 
 async def _kb_chapters(db: AsyncSession, record_id: int) -> list[dict]:
-    from api.services.tenders.bid_archive import HIST_BASE_ID, TECH_BID_TAG
     from db.models.knowledge import KnowledgeBase, KnowledgeDocument
 
     base = (
@@ -207,13 +209,12 @@ async def _kb_chapters(db: AsyncSession, record_id: int) -> list[dict]:
 
 def _file_chapters(row: TenderRecord) -> list[dict]:
     from api.services.tenders.assets import tenders_output_dir
-    from api.services.tenders.bid_archive import _brief_of, _files_of, prepare_chapters, resolve_chapters
     from api.services.tenders.outline import items_for_volume
 
-    brief = _brief_of(row)
+    brief = brief_of(row)
     root = tenders_output_dir()
     out: list[dict] = []
-    for vol, filename in _files_of(row, None):
+    for vol, filename in files_of(row, None):
         path = root / filename
         if not path.is_file():
             continue
@@ -350,9 +351,7 @@ async def _apply_status(
     if row is not None:
         warnings = [str(x) for x in (row.warnings or []) if str(x).strip()]
         user_id = int(row.user_id) if row.user_id else None
-        from api.services.tenders.bid_archive import _brief_of
-
-        brief = _brief_of(row)
+        brief = brief_of(row)
     planned = plan_marks(
         status=status,
         chapters=chapters,
@@ -451,12 +450,9 @@ async def list_history_chapters(
     user,
     admin: bool,
 ) -> dict:
-    from api.services.tenders.records import _assert_owner_or_admin, _get_row
-
-    row = await _get_row(db, record_public_id)
-    _assert_owner_or_admin(row, user, admin=admin)
+    row = await record_access.get_record_row(db, record_public_id)
+    assert_owner_or_admin(row, user, admin=admin)
     chapters = await chapters_for_record(db, row)
-    from api.services.tenders.history_preview import source_chapters
     originals = source_chapters(row)
     marks = await _marks_of(db, int(row.id))
     by = {(c["volume"], c["title"]): c for c in chapters}
@@ -492,14 +488,10 @@ async def list_history_chapters(
         view.update({"previewKey": ch.get("previewKey", ""),
                      "displayTitle": ch.get("displayTitle", ch["title"])})
         items.append(view)
-    from api.services.tenders.bid_archive import archive_state
-
     return {"recordId": row.public_id, "chapters": items, **archive_state(row)}
 
 
 async def save_manual_mark(db: AsyncSession, body, *, user, admin: bool) -> dict:
-    from api.services.tenders.records import _assert_owner_or_admin, _get_row
-
     verdict = (body.verdict or "").strip()
     if verdict not in {"good", "bad", "none"}:
         raise AppError(ErrorCode.VALIDATION, "标记只能是可参考、需规避或未标记", status_code=422)
@@ -516,11 +508,9 @@ async def save_manual_mark(db: AsyncSession, body, *, user, admin: bool) -> dict
     doc_id = (body.docId or "").strip()
     row = None
     if record_id:
-        row = await _get_row(db, record_id)
-        _assert_owner_or_admin(row, user, admin=admin)
-        from api.services.tenders.bid_archive import _brief_of
-
-        note = _clean_note(note, _brief_of(row))
+        row = await record_access.get_record_row(db, record_id)
+        assert_owner_or_admin(row, user, admin=admin)
+        note = _clean_note(note, brief_of(row))
     elif doc_id:
         await _assert_doc(db, doc_id, user=user, admin=admin)
     else:
@@ -546,7 +536,7 @@ async def save_manual_mark(db: AsyncSession, body, *, user, admin: bool) -> dict
         if not admin and mark.record_id and row is None:
             owner = await db.get(TenderRecord, int(mark.record_id))
             if owner is not None:
-                _assert_owner_or_admin(owner, user, admin=admin)
+                assert_owner_or_admin(owner, user, admin=admin)
         mark.verdict = verdict
         mark.problem_tags = tags
         mark.note = note

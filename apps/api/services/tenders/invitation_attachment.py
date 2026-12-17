@@ -64,7 +64,7 @@ def _source_rows(invitation_id):
 
 
 def _required(rows, root):
-    from api.services.tenders.native_format import word_format_section
+    from api.services.tenders.format_index import word_format_section
     for row in rows:
         if row.get('letter'):
             continue
@@ -85,7 +85,7 @@ def _required(rows, root):
 
 def format_source(paths):
     """Choose the format-bearing upload, independently of the upload order."""
-    from api.services.tenders.native_format import word_format_section
+    from api.services.tenders.format_index import word_format_section
     for path in paths:
         try:
             if word_format_section(Path(path))[1]:

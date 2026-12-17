@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
 
 from api.deps import AdminUser, CurrentUser, DbSession
 from api.schemas.mcp import CreateMcpServerRequest, UpdateMcpServerRequest, UpdateMcpToolRequest
 from api.services.mcp import servers as mcp_svc
+from api.services.mcp.session import shutdown_sessions
 from common.response import ok
 
-router = APIRouter(prefix="/mcp-servers", tags=["mcp"])
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await shutdown_sessions()
+
+
+router = APIRouter(prefix="/mcp-servers", tags=["mcp"], lifespan=_lifespan)
 
 
 @router.get("")

@@ -1,14 +1,12 @@
-"""异步 SQLAlchemy 引擎与请求级 Session。
+"""数据库入口。请求显式提交，独立的短写入使用 transaction_scope。"""
 
-FastAPI 依赖 ``get_db`` 每个请求一个 Session，结束时关闭。
-Worker 归档则直接用 ``AsyncSessionLocal()`` 上下文。
-"""
-
-from collections.abc import AsyncGenerator
 import asyncio
 import logging
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 
-from sqlalchemy import text
+import anyio
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -17,6 +15,8 @@ from sqlalchemy.ext.asyncio import (
 
 from common.config import get_settings
 from db.asyncmy_compat import install_asyncmy_buffer_workaround
+from db.read_phase import release_read_connection as release_read_connection
+from db.read_phase import track_request_reads
 
 _settings = get_settings()
 _url = _settings.database_url
@@ -36,11 +36,15 @@ if _is_sqlite:
     def _compile_big_integer_for_sqlite(_type, _compiler, **_kwargs) -> str:
         return "INTEGER"
 
-    engine = create_async_engine(_url, echo=False, connect_args={"timeout": 30})
+    engine = create_async_engine(
+        _url, echo=False, hide_parameters=True, connect_args={"timeout": 30}
+    )
 else:
     engine = create_async_engine(
         _url,
-        echo=_settings.debug,
+        # 交给公共日志处理器输出 SQL 模板，禁止 echo 直接向 stdout 打印参数。
+        echo=False,
+        hide_parameters=True,
         pool_pre_ping=True,
         pool_size=10,  # 默认连接池大小
         max_overflow=20,  # 最多额外创建的连接数
@@ -59,22 +63,69 @@ logger = logging.getLogger("db.session")
 
 async def wait_for_db(*, attempts: int = 10) -> None:
     """宿主机 Docker 端口转发偶发未就绪：握手包为空会报 2013。"""
-    last: BaseException | None = None
+    if attempts < 1:
+        raise ValueError("attempts must be positive")
     for i in range(1, attempts + 1):
         try:
             async with engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
             return
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-            logger.warning("mysql not ready attempt=%s/%s: %s", i, attempts, exc)
+        except Exception as exc:
+            logger.warning(
+                "database not ready attempt=%s/%s error=%s", i, attempts, type(exc).__name__
+            )
+            if i == attempts:
+                raise
             await asyncio.sleep(min(1.2 * i, 6))
-    raise last or RuntimeError("mysql unavailable")
+
+
+async def _finish_session(session: AsyncSession, *, failed: bool) -> None:
+    """清理失败时保留业务异常。正常路径的关闭异常仍需交给调用方。"""
+    try:
+        if failed and session.in_transaction():
+            await session.rollback()
+    except Exception:
+        logger.exception("database rollback failed")
+    finally:
+        try:
+            await session.close()
+        except Exception:
+            if not failed:
+                raise
+            logger.exception("database close failed during error handling")
+
+
+@asynccontextmanager
+async def session_scope() -> AsyncIterator[AsyncSession]:
+    """只管理会话寿命。正常关闭会丢弃未提交的写入，保留已提交的业务检查点。"""
+    session = AsyncSessionLocal()
+    failed = True
+    try:
+        yield session
+        failed = False
+    finally:
+        # SSE 断线会触发 AnyIO 持续取消，Worker 也可能直接调用 Task.cancel()。
+        # 把回滚和关闭放在同一个受保护的任务中，避免两者并发使用连接。
+        with anyio.CancelScope(shield=True):
+            cleanup = asyncio.create_task(_finish_session(session, failed=failed))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await asyncio.shield(cleanup)
+                raise
+
+
+@asynccontextmanager
+async def transaction_scope() -> AsyncIterator[AsyncSession]:
+    """自建会话的一次写入。调用方只执行 SQL 或 flush，退出前统一提交。"""
+    async with session_scope() as session:
+        yield session
+        if session.in_transaction():
+            await session.commit()
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-        finally:
-            await session.close()
+    """FastAPI 请求依赖。共享同一会话，不能在返回响应时自动提交。"""
+    async with session_scope() as session:
+        event.listen(session.sync_session, "after_begin", track_request_reads)
+        yield session

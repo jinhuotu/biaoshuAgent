@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
+from typing import Any
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.services.models import transport
 from api.services.models.urls import normalize_api_base
+from common import redis_tools
 from common.config import get_settings
 from common.errors import AppError, ErrorCode
 from common.logging import get_logger
@@ -36,29 +40,41 @@ def local_hash_embed(text: str, dim: int) -> list[float]:
     return [v / norm for v in vec]
 
 
-def _format_http_error(resp: httpx.Response) -> str:
-    """尽量取出网关返回的可读错误，避免只剩 Client error '400'。"""
-    detail = ""
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            err = data.get("error")
-            if isinstance(err, dict):
-                detail = str(err.get("message") or err.get("msg") or err)
-            else:
-                detail = str(
-                    data.get("message") or data.get("msg") or data.get("detail") or ""
-                )
-    except Exception:  # noqa: BLE001
-        detail = (resp.text or "")[:400]
-    detail = detail.strip()
-    if detail:
-        return f"{resp.status_code} {resp.reason_phrase}: {detail}"
-    return f"{resp.status_code} {resp.reason_phrase}"
+def _parse_vectors(data: dict[str, Any], count: int) -> list[list[float]]:
+    """有 index 时按它恢复输入顺序。无 index 时要求整个批次都按原顺序返回。"""
+    items = data.get("data")
+    if (
+        not isinstance(items, list)
+        or len(items) != count
+        or not all(isinstance(x, dict) for x in items)
+    ):
+        raise AppError(ErrorCode.INTERNAL, "Embedding 返回条数或格式不正确", status_code=502)
+    if any("index" in item for item in items):
+        indices = [item.get("index") for item in items]
+        if not all(type(i) is int for i in indices) or sorted(indices) != list(range(count)):
+            raise AppError(
+                ErrorCode.INTERNAL, "Embedding 返回索引缺失、重复或越界", status_code=502
+            )
+        items = sorted(items, key=lambda x: x["index"])
+    vectors = []
+    for item in items:
+        raw = item.get("embedding")
+        if not isinstance(raw, list) or not raw:
+            raise AppError(ErrorCode.INTERNAL, "Embedding 返回了空向量", status_code=502)
+        try:
+            if any(isinstance(x, bool) for x in raw):
+                raise ValueError
+            vector = [float(v) for v in raw]
+            if not all(math.isfinite(v) for v in vector):
+                raise ValueError
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise AppError(ErrorCode.INTERNAL, "Embedding 返回了无效向量", status_code=502) from exc
+        vectors.append(vector)
+    return vectors
 
 
 class EmbeddingClient:
-    """Vector model client driven by 模型管理 DB config (no .env fallback)."""
+    """只使用模型管理中的配置。每次调用独立管理连接，批次间复用同一客户端。"""
 
     def __init__(
         self,
@@ -69,6 +85,8 @@ class EmbeddingClient:
         dim: int = 1536,
         batch_size: int | None = None,
         max_chars: int | None = None,
+        timeout_seconds: float = 90.0,
+        config_id: str = "",
     ) -> None:
         settings = get_settings()
         self.dim = int(dim or 1536)
@@ -77,7 +95,12 @@ class EmbeddingClient:
         self._model = model
         self._batch_size = max(1, int(batch_size or settings.embedding_batch_size or 8))
         self._max_chars = max(256, int(max_chars or settings.embedding_max_chars or 6000))
-        # 部分网关不接受 dimensions；首次 400 后对该 client 永久跳过
+        self._timeout = transport.model_timeout(float(timeout_seconds or 90))
+        # 按服务地址、配置、模型及请求维度隔离缓存。Redis key 不包含明文地址或凭据。
+        self._scope = json.dumps(
+            ["v2", self._api_base, config_id, model, self.dim], ensure_ascii=False
+        )
+        self._configured_dim = self.dim
         self._send_dimensions = self.dim > 0
         if not self._api_base:
             raise AppError(
@@ -85,38 +108,52 @@ class EmbeddingClient:
                 "Embedding not configured: 请在「模型管理」中配置并启用 Embedding 模型",
                 status_code=503,
             )
-        logger.info(
-            "embedding provider=remote model=%s base=%s dim=%s batch=%s",
-            self._model,
-            self._api_base,
-            self.dim,
-            self._batch_size,
-        )
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """先按实际发送的文本去重，再按原始下标返回。缓存故障不能重放远端调用。"""
         if not texts:
             return []
-        # Redis String 缓存：命中则跳过远端调用
-        try:
-            from common.redis_tools import (
-                get_cached_embeddings_batch,
-                set_cached_embeddings_batch,
-            )
+        prepared = self._prepare_texts(texts)
+        unique = list(dict.fromkeys(prepared))
+        found = await self._read_cache(unique)
+        missing = [text for text in unique if text not in found]
+        if missing:
+            fresh = await self._remote_embed(missing)
+            actual = len(fresh[0])
+            if any(len(v) != actual for v in fresh) or (found and actual != self.dim):
+                raise AppError(
+                    ErrorCode.INTERNAL, "Embedding 批次之间的向量维度不一致", status_code=502
+                )
+            if self.dim != actual:
+                logger.warning("embedding dim mismatch config=%s actual=%s", self.dim, actual)
+                self.dim = actual
+            found.update(zip(missing, fresh, strict=True))
+            if self.dim == self._configured_dim:
+                await self._write_cache(missing, fresh)
+        # 同一文本只请求一次，调用方原地处理某条向量时不能影响其他位置。
+        if len(unique) != len(prepared):
+            return [found[text].copy() for text in prepared]
+        return [found[text] for text in prepared]
 
-            cached, missing_idx = await get_cached_embeddings_batch(self._model, texts)
-            if not missing_idx:
-                return [v for v in cached if v is not None]
-            to_embed = [texts[i] for i in missing_idx]
-            fresh = await self._remote_embed(to_embed)
-            await set_cached_embeddings_batch(self._model, to_embed, fresh)
-            for i, vec in zip(missing_idx, fresh, strict=True):
-                cached[i] = vec
-            return [v if v is not None else [] for v in cached]
-        except AppError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("embed cache bypass: %s", exc)
-            return await self._remote_embed(texts)
+    async def _read_cache(self, texts: list[str]) -> dict[str, list[float]]:
+        if self.dim != self._configured_dim:
+            return {}
+        try:
+            cached, _ = await redis_tools.get_cached_embeddings_batch(self._scope, texts)
+            return {
+                text: vec
+                for text, vec in zip(texts, cached, strict=True)
+                if vec is not None and len(vec) == self.dim
+            }
+        except Exception as exc:
+            logger.warning("embedding cache read skipped: %s", type(exc).__name__)
+            return {}
+
+    async def _write_cache(self, texts: list[str], vectors: list[list[float]]) -> None:
+        try:
+            await redis_tools.set_cached_embeddings_batch(self._scope, texts, vectors)
+        except Exception as exc:
+            logger.warning("embedding cache write skipped: %s", type(exc).__name__)
 
     async def embed_query(self, text: str) -> list[float]:
         vectors = await self.embed_documents([text])
@@ -137,97 +174,61 @@ class EmbeddingClient:
         return out
 
     async def _remote_embed(self, texts: list[str]) -> list[list[float]]:
-        prepared = self._prepare_texts(texts)
-        if len(prepared) <= self._batch_size:
-            return await self._remote_embed_batch(prepared)
-
         vectors: list[list[float]] = []
-        total = len(prepared)
-        for start in range(0, total, self._batch_size):
-            batch = prepared[start : start + self._batch_size]
-            logger.info(
-                "embedding batch %s-%s / %s",
-                start + 1,
-                start + len(batch),
-                total,
-            )
-            vectors.extend(await self._remote_embed_batch(batch))
+        with transport.translate_http_errors(
+            self._timeout, api_base=self._api_base, service="Embedding"
+        ):
+            async with transport.http_client(timeout=self._timeout) as client:
+                for start in range(0, len(texts), self._batch_size):
+                    batch = texts[start : start + self._batch_size]
+                    response = await self._post_embeddings(client, batch)
+                    if response.status_code == 400 and len(batch) > 1:
+                        # 部分网关只支持单条输入。只对真实 HTTP 400 分拆，不能从错误文案猜状态。
+                        for text in batch:
+                            single = await self._post_embeddings(client, [text])
+                            vectors.extend(self._read_response(single, 1))
+                    else:
+                        vectors.extend(self._read_response(response, len(batch)))
         return vectors
 
-    async def _remote_embed_batch(self, texts: list[str]) -> list[list[float]]:
-        """单批调用；批量 400 时降级为逐条，兼容严格网关。"""
-        try:
-            return await self._post_embeddings(texts)
-        except AppError as exc:
-            if len(texts) <= 1 or "400" not in str(exc.msg):
-                raise
-            logger.warning(
-                "embedding batch size=%s got 400; fallback to single input",
-                len(texts),
-            )
-            vectors: list[list[float]] = []
-            for one in texts:
-                vectors.extend(await self._post_embeddings([one]))
-            return vectors
-
-    async def _post_embeddings(self, texts: list[str]) -> list[list[float]]:
+    async def _post_embeddings(self, client: httpx.AsyncClient, texts: list[str]) -> httpx.Response:
         url = f"{self._api_base}/embeddings"
-        headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        payload: dict = {
-            "model": self._model,
-            "input": texts,
-        }
+        headers = transport.model_headers(self._api_key)
+        payload: dict[str, Any] = {"model": self._model, "input": texts}
         if self._send_dimensions:
             payload["dimensions"] = self.dim
+        response = await client.post(url, headers=headers, json=payload)
+        if (
+            "dimensions" in payload
+            and response.status_code in {400, 422}
+            and (
+                "dimension" in response.text.lower()
+                or (response.status_code == 400 and not response.text.strip())
+            )
+        ):
+            # 只在网关拒绝维度参数时回退，鉴权失败、限流和服务故障均直接返回。
+            payload.pop("dimensions")
+            response = await client.post(url, headers=headers, json=payload)
+            if response.is_success or response.status_code == 400:
+                self._send_dimensions = False
+        return response
 
-        try:
-            async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code >= 400 and "dimensions" in payload:
-                    # 网关不支持 dimensions：去掉后重试，并记住不再发送
-                    payload.pop("dimensions", None)
-                    self._send_dimensions = False
-                    logger.info("embedding retry without dimensions")
-                    resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code in {401, 403}:
-                    raise AppError(
-                        ErrorCode.INTERNAL,
-                        "Embedding 鉴权失败，请在「模型管理」检查用于知识库的 API Key",
-                        status_code=502,
-                    )
-                if resp.status_code >= 400:
-                    raise AppError(
-                        ErrorCode.INTERNAL,
-                        f"embedding request failed: {_format_http_error(resp)}",
-                        status_code=502,
-                    )
-                data = resp.json()
-        except AppError:
-            raise
-        except Exception as exc:  # noqa: BLE001
+    @staticmethod
+    def _read_response(response: httpx.Response, count: int) -> list[list[float]]:
+        if response.status_code in {401, 403}:
             raise AppError(
                 ErrorCode.INTERNAL,
-                f"embedding request failed: {exc}",
+                "Embedding 鉴权失败，请在「模型管理」检查用于知识库的 API Key",
                 status_code=502,
-            ) from exc
-
-        items = data.get("data") or []
-        items = sorted(items, key=lambda x: x.get("index", 0))
-        vectors = [list(map(float, it["embedding"])) for it in items]
-        if len(vectors) != len(texts):
-            raise AppError(ErrorCode.INTERNAL, "embedding response size mismatch", status_code=502)
-        if vectors:
-            actual_dim = len(vectors[0])
-            if actual_dim != self.dim:
-                logger.warning(
-                    "embedding dim mismatch config=%s actual=%s; using actual",
-                    self.dim,
-                    actual_dim,
-                )
-                self.dim = actual_dim
-        return vectors
+            )
+        if not response.is_success:
+            raise AppError(
+                ErrorCode.INTERNAL,
+                f"Embedding 请求失败（HTTP {response.status_code}）",
+                status_code=502,
+            )
+        data = transport.response_object(response, service="Embedding")
+        return _parse_vectors(data, count)
 
 
 async def get_embedding_client(db: AsyncSession) -> EmbeddingClient:

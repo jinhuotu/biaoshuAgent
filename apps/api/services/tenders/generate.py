@@ -1,10 +1,10 @@
-"""生成投标 Word，并可选复制资质 PDF。"""
+"""通用标书的单卷生成、双卷合并与交付。Word 写入顺序见 volume_document.py。"""
 
 from __future__ import annotations
 
+import logging
 import re
 import shutil
-import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -16,13 +16,16 @@ from api.services.tenders.assets import (
     find_qualification_pdf,
     tenders_output_dir,
 )
+from api.services.tenders.assets import (
+    resolve_output_file as resolve_output_file,
+)
 from api.services.tenders.schema import BidBrief, PlaceholderItem, default_brief
 from api.services.tenders.slots import list_slots_status
+from api.services.tenders.volume_document import VolumeDocument
 from common.config import get_settings
 
 logger = logging.getLogger("api.tenders.generate")
 
-_FILE_RE = re.compile(r"^[a-f0-9]{12}(?:\.format)?\.(docx|pdf)$", re.I)
 _UNSAFE = re.compile(r'[\\/:*?"<>|\s]+')
 
 
@@ -45,68 +48,6 @@ def generate_volume(brief: BidBrief) -> str:
     return v if v in {"business", "technical", "full"} else "business"
 
 
-def _scoring_texts_for_quality(
-    dest: Path,
-    catalog_facts: list | None,
-    generation_metadata: dict | None = None,
-) -> list[str]:
-    try:
-        from docx import Document
-
-        paragraphs = [str(p.text or "").strip() for p in Document(str(dest)).paragraphs]
-        sections = (generation_metadata or {}).get("sections") if isinstance(generation_metadata, dict) else None
-        if isinstance(sections, list):
-            selected: list[str] = []
-            for section in sections:
-                if not isinstance(section, dict):
-                    continue
-                title = str(section.get("section") or "").strip()
-                wanted = len(section.get("items") or [])
-                if not title or not wanted:
-                    continue
-                start = next(
-                    (
-                        i for i in range(len(paragraphs) - 1, -1, -1)
-                        if paragraphs[i].split("\t", 1)[0].strip() == title
-                    ),
-                    None,
-                )
-                if start is None:
-                    continue
-                end = len(paragraphs)
-                for i in range(start + 1, len(paragraphs)):
-                    if re.match(r"^[一二三四五六七八九十百]+、", paragraphs[i]):
-                        end = i
-                        break
-                candidates = [
-                    text for text in paragraphs[start + 1:end]
-                    if (len(text) >= 60 or "我方针对" in text) and "我方" in text
-                    and not text.startswith(("投标人", "法定代表人", "日期"))
-                ]
-                selected.extend(candidates[:wanted])
-            if len(selected) >= 2:
-                return selected
-        candidates = [
-            text for text in paragraphs
-            if (len(text) >= 60 or "我方针对" in text) and "我方" in text
-            and not text.startswith(("投标人", "法定代表人", "日期"))
-        ]
-        if len(candidates) >= 2:
-            return candidates
-    except Exception:
-        pass
-    texts: list[str] = []
-    for fact in catalog_facts or []:
-        if not isinstance(fact, dict) or not isinstance(fact.get("_scoring_drafts"), dict):
-            continue
-        for value in fact["_scoring_drafts"].values():
-            if isinstance(value, dict):
-                value = value.get("text") or ""
-            if str(value or "").strip():
-                texts.append(str(value).strip())
-    return texts
-
-
 def generate_bid(
     brief: BidBrief,
     *,
@@ -116,194 +57,106 @@ def generate_bid(
     word_bindings: list[dict] | None = None,
     word_sources: dict | None = None,
 ) -> dict[str, object]:
-    from api.services.tenders.native_format import prefer_native_format
-    from api.services.tenders.material_intents import prepare_structural_demands, coverage
-    from api.services.tenders.company_identity import guard_document_subjects, guard_draft_subjects
+    """生成一卷并返回文件引用、告警与质量报告。记录保存和审批由 records 负责。
 
-    # 正式生成的封面日期取生成当天；不让草稿中的旧日期进入新产物。
+    会回写 brief 的生成日期、资料需求和标题来源。双卷调用必须分别传入各自的 brief。
+    """
+    from api.services.tenders.company_identity import guard_draft_subjects, missing_company_notes
+    from api.services.tenders.material_intents import coverage, prepare_structural_demands
+    from api.services.tenders.native_outline import prefer_native_format
+
+    # 先核对草稿主体，再允许组卷器接触文件。封面日期不沿用历史草稿。
     brief.bidDate = date.today().isoformat()
-    prepare_structural_demands(brief,catalog_slots)
+    prepare_structural_demands(brief, catalog_slots)
     native = prefer_native_format(brief)
-    subject_notes = guard_draft_subjects(brief)
-    vol = generate_volume(brief)
+    warnings = list(guard_draft_subjects(brief))
+    volume = generate_volume(brief)
     stem = uuid4().hex[:12]
-    out_dir = tenders_output_dir()
-    dest = out_dir / f"{stem}.docx"
-    pdf_src = find_qualification_pdf() if brief.attachQualifications and vol == "business" else None
-    attachment_notes = []
-    if pdf_src is not None:
-        from api.services.tenders.assets import qualification_matches_company
-
-        if not qualification_matches_company(pdf_src, brief.bidderName):
-            attachment_notes.append('资质附件所属公司不符或尚未核验，未采用；请在资料库按本次投标人上传并核验')
-            pdf_src = None
-    try:
-        from api.services.tenders.assemble import assemble_bid_docx
-    except ImportError as exc:
-        from common.errors import AppError, ErrorCode
-
-        raise AppError(
-            ErrorCode.INTERNAL,
-            "组卷模块加载失败。Windows 下改后端代码不会自动重载，请重启 API 后再点「生成并预览」。",
-            status_code=500,
-        ) from exc
-
-    builder = assemble_bid_docx
-    if brief.requirementsDriven:
-        from api.services.tenders.document import build_bid_docx
-
-        builder = build_bid_docx
-    object.__setattr__(brief, '_heading_style_report', {})
-    assembly_started = perf_counter()
-    _, warnings = builder(
-        brief,
-        dest,
-        qualification_pdf=pdf_src,
+    doc = VolumeDocument(
+        brief=brief,
+        path=tenders_output_dir() / f"{stem}.docx",
+        volume=volume,
         catalog_slots=catalog_slots,
         catalog_media=catalog_media,
         catalog_facts=catalog_facts,
-        volume=vol,
-        defer_layout=True,
+        warnings=warnings,
     )
-    preserve_headings = brief._heading_style_report.get('source') == 'original'
-    logger.info("perf stage=组卷 volume=%s seconds=%.3f", vol, perf_counter() - assembly_started)
-    warnings = [*subject_notes, *warnings]
-    from docx import Document
-    from docx.oxml.ns import qn
-    from api.services.tenders.document import (
-        clean_visible_prompts,
-        normalize_auth_role_paragraphs,
-        normalize_signoff_block,
-    )
-    from api.services.tenders.pdf_format import _fill_bid_bond_paragraph
+    qualification, attachment_notes = _qualification_for_volume(brief, volume)
+    doc.assemble(qualification)
+    word_outcomes = doc.fill_word_materials(word_bindings, word_sources)
+    form_cleanup = doc.fill_forms_and_invitation()
 
-    post = Document(dest)
-    if brief.bidBondYuan is not None:
-        for element in post.element.body.iter(qn("w:p")):
-            _fill_bid_bond_paragraph(element, brief)
-    auth_count = normalize_auth_role_paragraphs(post, brief)
-    clean_visible_prompts(post)
-    normalize_signoff_block(post.paragraphs)
-    if auth_count or brief.bidBondYuan is not None:
-        post.save(dest)
-    if auth_count:
-        warnings.append(f"授权委托书角色槽位按法人/代理人字段重写 {auth_count} 段")
-    word_outcomes = []
-    if word_bindings:
-        from api.services.cablepkg.word_materials import apply
-        from api.services.tenders.native_format import _import_form_xml
-        selected = [binding for binding in word_bindings if vol == 'full' or binding.get('volume') in {vol, 'full', ''}]
-        word_outcomes = apply(post, selected, word_sources or {}, import_xml=_import_form_xml,
-                              section_titles=[item.rawTitle or item.title for item in brief.outlineItems])
-        for row in word_outcomes:
-            if row['status'] in {'copied', 'filled'}:
-                warnings.append('已复用 Word 资料：' + row['targetTitle'] + '；测试模板及待填字段须人工确认')
-            elif row['status'] == 'needs_review':
-                warnings.append('Word 资料待核对：' + row['targetTitle'] + '；' + row.get('reason', '未找到可填字段'))
-        post.save(dest)
-    from api.services.cablepkg.word_materials import prune_placeholder_boxes
-    removed_boxes = prune_placeholder_boxes(post, word_outcomes, word_bindings or [])
-    if removed_boxes:
-        post.save(dest)
-    table_outcomes = []
-    if brief.bidTableImportId:
-        from api.services.bid_table_import import fill_document
-        warnings.extend(fill_document(dest, brief.bidTableImportId, brief.invitationId, vol, outcomes=table_outcomes))
-    from api.services.tenders.invitation_attachment import insert_required_invitation
-    warnings.extend(insert_required_invitation(dest, brief.invitationId))
-    # Reconcile only after all table/content writers; preserve source tables and
-    # unrelated missing evidence. This does not change bid eligibility.
-    from api.services.cablepkg.form_reconcile import reconcile_form_placeholders
-    from api.services.tenders.directory_guard import directory_blocks
-    final_document = Document(dest)
-    form_cleanup = reconcile_form_placeholders(final_document, table_outcomes, excluded=directory_blocks(final_document))
-    from api.services.cablepkg.form_pagination import normalize_duplicate_page_breaks
-    pagination_cleanup = normalize_duplicate_page_breaks(final_document)
-    if form_cleanup or pagination_cleanup:
-        final_document.save(dest)
-    warnings.extend(n for n in brief.materialIntentNotes if n not in warnings)
+    # 资料匹配可能在组卷过程中补充缺件提示，按既有展示顺序汇总。
+    warnings.extend(note for note in brief.materialIntentNotes if note not in warnings)
     warnings.extend(attachment_notes)
-    from api.services.tenders.company_identity import missing_company_notes
-    warnings.extend(n for n in missing_company_notes(brief) if n not in warnings)
-    # Every volume runs the same final recovery after all content writers.
-    logger.warning('TOC_FIX_ENTER vol=%s native=%s', vol, native)
-    toc_started = perf_counter()
-    from api.services.tenders.technical_toc import finalize, _regions
-    try:
-        rebuilt = Document(dest)
-        region_count = len(_regions(rebuilt))
-        logger.warning('TOC_FIX_REGIONS vol=%s regions=%s', vol, region_count)
-        page_format = brief.documentFormat
-        if vol == 'technical':
-            from api.services.tenders.schema import DocumentFormat
-            spec = page_format.technicalFormat
-            page_format = DocumentFormat(pageNumberStart=spec.pageNumberStart if spec.pageStartSet else 'body')
-        warnings.extend(finalize(
-            rebuilt, brief, page_format, facts=catalog_facts, slots=catalog_slots,
-            media=catalog_media, layout=False, preserve_headings=preserve_headings,
-        ))
-        result = getattr(rebuilt.element, '_toc_audit', {})
-        rebuilt_ok = bool(result.get('body_count'))
-        logger.warning('TOC_FIX_SYNC vol=%s ok=%s', vol, rebuilt_ok)
-        if rebuilt_ok:
-            rebuilt.save(dest)
-            logger.warning('TOC_FIX_SAVED vol=%s', vol)
-            warnings.append('目录：校验前已按正文标题统一重建')
-        elif region_count:
-            warnings.append('目录：未识别到可重建的目录条目，保留原状')
-        else:
-            warnings.append('目录：文档内未找到目录域及可收录标题，保留原状')
-        logger.info("perf stage=TOC_FIX volume=%s seconds=%.3f", vol, perf_counter() - toc_started)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning('TOC_FIX_ERROR vol=%s err=%r', vol, exc)
-        warnings.append('目录重建跳过：' + str(exc))
-        logger.info("perf stage=TOC_FIX volume=%s seconds=%.3f error=1", vol, perf_counter() - toc_started)
-    if native:
-        from docx import Document
+    warnings.extend(note for note in missing_company_notes(brief) if note not in warnings)
 
-        from api.services.tenders.native_format import reconcile_toc_references, validate_native_toc
+    doc.recover_toc(native=native)
+    toc = doc.finalize_layout()
+    images = _inspect_images(doc.path, warnings)
+    quality, scoring = _check_scoring(doc)
 
-        # 校验前兜底：前面任何一步（表单清理、分页归一）删掉了正文里带书签的段落，
-        # 目录行就会变成指向不存在目标的孤儿行。这里按「目标书签是否存在」统一处理，
-        # 避免一条陈旧目录条目把整次生成打成 422。
-        checked = Document(dest)
-        toc_fix = reconcile_toc_references(checked)
-        if toc_fix["rebound"] or toc_fix["dropped"]:
-            checked.save(dest)
-            warnings.append(
-                "目录条目校正：重绑 {} 条，删除 {} 条".format(
-                    toc_fix["rebound"], toc_fix["dropped"]
-                )
-            )
-        validate_native_toc(Document(dest))
+    return {
+        **_delivery_files(doc, qualification),
+        "warnings": warnings,
+        "imageQuality": {volume: images},
+        "tocAudit": {volume: toc},
+        "wordMaterialOutcomes": word_outcomes,
+        "formPlaceholderCleanup": {volume: form_cleanup},
+        "defaultsUsed": brief.bidderName,
+        "generateVolume": volume,
+        "materialCoverage": {volume: coverage(brief, volume)},
+        "materialIntentComplete": brief.materialIntentComplete,
+        "scoringUniqueness": quality,
+        "scoringGeneration": scoring,
+        "headingStyleReport": getattr(brief, "_heading_style_report", {}),
+    }
 
-    from api.services.tenders.technical_toc import audit
-    from api.services.tenders.document import finalize_body_layout
-    production_dir = (Path(__file__).resolve().parents[4] / "storage" / "tenders").resolve()
-    final_document = Document(dest)
-    if out_dir.resolve() != production_dir:
-        finalize_body_layout(final_document, brief.documentFormat, preserve_headings=preserve_headings)
-        warnings.extend(getattr(final_document.element, "_layout_notes", []))
-        final_document.save(dest)
-    final_toc = audit(final_document, brief=brief)
-    for issue in final_toc['missing']:
-        note = f"TOC_MISSING level={issue['level']} title={issue['title']}"
-        if note not in warnings:
-            warnings.append(note)
-    guard_document_subjects(Document(dest), brief)
 
-    # COM pagination belongs to the delivered storage path. Unit and fixture
-    # outputs use temporary directories and must remain deterministic and fast.
-    if out_dir.resolve() == production_dir:
-        from api.services.tenders.assemble import finalize_word_layout
+def _qualification_for_volume(brief: BidBrief, volume: str) -> tuple[Path | None, list[str]]:
+    """只有商务卷可以附带单独的资质 PDF，且必须先核对所属公司。"""
+    if not brief.attachQualifications or volume != "business":
+        return None, []
+    source = find_qualification_pdf()
+    if source is None:
+        return None, []
 
-        warnings.extend(finalize_word_layout(dest, vol, brief.documentFormat, preserve_headings=preserve_headings))
-        final_toc = audit(Document(dest), brief=brief)
-        for issue in final_toc['missing']:
-            note = f"TOC_MISSING level={issue['level']} title={issue['title']}"
-            if note not in warnings:
-                warnings.append(note)
+    from api.services.tenders.assets import qualification_matches_company
 
+    if not qualification_matches_company(source, brief.bidderName):
+        return None, ["资质附件所属公司不符或尚未核验，未采用；请在资料库按本次投标人上传并核验"]
+    return source, []
+
+
+def _delivery_files(doc: VolumeDocument, qualification: Path | None) -> dict[str, str | None]:
+    """只在终检完成后复制附件。下游记录依赖未生成的卷保留原来的空值。"""
+    project = doc.brief.projectName
+    files: dict[str, str | None] = {
+        "docxFile": None,
+        "techDocxFile": None,
+        "pdfFile": None,
+        "downloadName": "",
+        "techDownloadName": None,
+        "pdfDownloadName": None,
+    }
+    if doc.volume == "technical":
+        files["techDocxFile"] = doc.path.name
+        files["techDownloadName"] = safe_download_name(project, suffix="技术标.docx")
+        return files
+
+    files["docxFile"] = doc.path.name
+    suffix = "投标文件.docx" if doc.volume == "full" else "商务标.docx"
+    files["downloadName"] = safe_download_name(project, suffix=suffix)
+    if qualification is not None:
+        pdf_path = doc.path.with_suffix(".pdf")
+        shutil.copy2(qualification, pdf_path)
+        files["pdfFile"] = pdf_path.name
+        files["pdfDownloadName"] = safe_download_name(project, suffix="资质文件.pdf")
+    return files
+
+
+def _inspect_images(dest: Path, warnings: list[str]) -> dict:
+    """依据最终排版尺寸提示低清图片，保持逐图告警顺序。"""
     from api.services.cablepkg.image_quality import inspect_docx
 
     image_quality = inspect_docx(dest)
@@ -316,84 +169,129 @@ def generate_bid(
             )
         elif image.get("error"):
             warnings.append(f"附件图片检查失败：{image['part']}，{image['error']}")
+    return image_quality
 
-    from api.services.tenders.scoring_points import scoring_uniqueness
-    from api.services.tenders.qa import load_qa_bundle
 
-    scoring_texts = _scoring_texts_for_quality(
-        dest,
-        catalog_facts,
-        getattr(brief, "scoringMetadata", None),
+def _is_scoring_body(text: str) -> bool:
+    return (
+        "我方" in text
+        and (len(text) >= 60 or "我方针对" in text)
+        and not text.startswith(("投标人", "法定代表人", "日期"))
     )
-    technical_qa = load_qa_bundle(stem).get(vol, {}) if vol == "technical" else {}
-    scoring_quality = technical_qa.get("scoringUniqueness") or scoring_uniqueness(scoring_texts)
+
+
+def _section_scoring_texts(paragraphs: list[str], sections: list) -> list[str]:
+    """同名标题通常先出现在目录里，从后往前找正文，再按该节评分项数截取。"""
+    selected = []
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        title = str(section.get("section") or "").strip()
+        wanted = len(section.get("items") or [])
+        if not title or not wanted:
+            continue
+        start = next(
+            (
+                i
+                for i in reversed(range(len(paragraphs)))
+                if paragraphs[i].split("\t", 1)[0].strip() == title
+            ),
+            None,
+        )
+        if start is None:
+            continue
+        for i in range(start + 1, len(paragraphs)):
+            text = paragraphs[i]
+            if re.match(r"^[一二三四五六七八九十百]+、", text):
+                break
+            if _is_scoring_body(text):
+                selected.append(text)
+                wanted -= 1
+                if not wanted:
+                    break
+    return selected
+
+
+def _scoring_texts_for_quality(
+    dest: Path,
+    catalog_facts: list | None,
+    generation_metadata: dict | None = None,
+) -> list[str]:
+    """重复度比较需要至少两段。依次尝试本卷章节、全部正文、资料库草稿。"""
+    from docx import Document
+
+    try:
+        paragraphs = [str(p.text or "").strip() for p in Document(str(dest)).paragraphs]
+        if isinstance(generation_metadata, dict):
+            sections = generation_metadata.get("sections")
+            if isinstance(sections, list):
+                selected = _section_scoring_texts(paragraphs, sections)
+                if len(selected) >= 2:
+                    return selected
+        candidates = [text for text in paragraphs if _is_scoring_body(text)]
+        if len(candidates) >= 2:
+            return candidates
+    except Exception:
+        logger.debug("评分正文读取失败，回退到评分草稿", exc_info=True)
+
+    texts = []
+    for fact in catalog_facts or []:
+        if not isinstance(fact, dict) or not isinstance(fact.get("_scoring_drafts"), dict):
+            continue
+        for value in fact["_scoring_drafts"].values():
+            if isinstance(value, dict):
+                value = value.get("text") or ""
+            if str(value or "").strip():
+                texts.append(str(value).strip())
+    return texts
+
+
+def _has_degraded_scoring(generation: dict | None) -> bool:
+    if not isinstance(generation, dict):
+        return False
+    for section in generation.get("sections", []):
+        if not isinstance(section, dict):
+            continue
+        if any(
+            isinstance(item, dict) and item.get("degraded") for item in section.get("items") or []
+        ):
+            return True
+    return False
+
+
+def _check_scoring(doc: VolumeDocument) -> tuple[dict, dict]:
+    """技术卷优先采用组卷时保存的评分结果，避免用整卷文本覆盖分节诊断。"""
+    from api.services.tenders.qa import load_qa_bundle
+    from api.services.tenders.scoring_quality import scoring_uniqueness
+
+    stem = doc.path.stem
+    metadata = getattr(doc.brief, "scoringMetadata", {})
+    texts = _scoring_texts_for_quality(doc.path, doc.catalog_facts, metadata)
+    technical_qa = load_qa_bundle(stem).get(doc.volume, {}) if doc.volume == "technical" else {}
+    scoring_quality = technical_qa.get("scoringUniqueness") or scoring_uniqueness(texts)
     logger.warning(
         "scoring uniqueness: max Jaccard = %.3f (pair=%s), dup_count=%d, severe_count=%d",
-        scoring_quality["max_jaccard"], scoring_quality["max_pair"],
-        scoring_quality["dup_count"], scoring_quality["severe_count"],
+        scoring_quality["max_jaccard"],
+        scoring_quality["max_pair"],
+        scoring_quality["dup_count"],
+        scoring_quality["severe_count"],
     )
-    if scoring_quality["severe_count"] > 0 and "内容重复度超标" not in warnings:
-        warnings.append("内容重复度超标")
-    scoring_generation = technical_qa.get("scoringGeneration") or getattr(brief, "scoringMetadata", {})
-    if any(
-        item.get("degraded")
-        for section in (scoring_generation.get("sections", []) if isinstance(scoring_generation, dict) else [])
-        if isinstance(section, dict)
-        for item in (section.get("items", []) or [])
-        if isinstance(item, dict)
-    ):
-        warnings.append("评分项正文生成不足，已按兜底模式输出，请核对")
+    if scoring_quality["severe_count"] > 0 and "内容重复度超标" not in doc.warnings:
+        doc.warnings.append("内容重复度超标")
+
+    scoring_generation = technical_qa.get("scoringGeneration") or metadata
+    if _has_degraded_scoring(scoring_generation):
+        doc.warnings.append("评分项正文生成不足，已按兜底模式输出，请核对")
     try:
         from api.services.tenders.qa import save_scoring_generation_quality
 
         save_scoring_generation_quality(
-            stem,
-            vol,
-            scoring_quality,
-            generation=scoring_generation,
+            stem, doc.volume, scoring_quality, generation=scoring_generation
         )
     except Exception:
+        # 单独保存诊断信息失败不影响已生成文件，调用方仍能取得下方返回的指标。
         logger.exception("评分重复度 QA sidecar 写入失败")
-
-    pdf_name = ""
-    if pdf_src is not None:
-        pdf_name = f"{stem}.pdf"
-        shutil.copy2(pdf_src, out_dir / pdf_name)
-
-    out: dict[str, object] = {
-        "docxFile": None,
-        "techDocxFile": None,
-        "pdfFile": None,
-        "downloadName": "",
-        "techDownloadName": None,
-        "pdfDownloadName": None,
-        "warnings": warnings,
-        "imageQuality": {vol: image_quality},
-        "tocAudit": {vol: final_toc},
-        "wordMaterialOutcomes": word_outcomes,
-        "formPlaceholderCleanup": {vol: form_cleanup},
-        "defaultsUsed": brief.bidderName,
-        "generateVolume": vol,
-        "materialCoverage": {vol:coverage(brief,vol)},
-        "materialIntentComplete": brief.materialIntentComplete,
-        "scoringUniqueness": scoring_quality,
-        "scoringGeneration": scoring_generation,
-        "headingStyleReport": getattr(brief, '_heading_style_report', {}),
-    }
-    if vol == "technical":
-        out["techDocxFile"] = dest.name
-        out["techDownloadName"] = safe_download_name(brief.projectName, suffix="技术标.docx")
-    elif vol == "full":
-        out["docxFile"] = dest.name
-        out["downloadName"] = safe_download_name(brief.projectName, suffix="投标文件.docx")
-    else:
-        out["docxFile"] = dest.name
-        out["downloadName"] = safe_download_name(brief.projectName, suffix="商务标.docx")
-        out["pdfFile"] = pdf_name or None
-        out["pdfDownloadName"] = (
-            safe_download_name(brief.projectName, suffix="资质文件.pdf") if pdf_name else None
-        )
-    return out
+    return scoring_quality, scoring_generation
 
 
 _MERGE_KEYS = (
@@ -407,6 +305,7 @@ _MERGE_KEYS = (
 
 
 def merge_generated(base: dict[str, object], extra: dict[str, object]) -> dict[str, object]:
+    """以商务卷为主，按既有白名单合并文件、缺件与质量信息，不覆盖已存在的文件名。"""
     out = dict(base)
     for key in _MERGE_KEYS:
         if extra.get(key) and not out.get(key):
@@ -416,10 +315,19 @@ def merge_generated(base: dict[str, object], extra: dict[str, object]) -> dict[s
         if note not in notes:
             notes.append(note)
     out["warnings"] = notes
-    out['materialCoverage'] = {**(base.get('materialCoverage') or {}), **(extra.get('materialCoverage') or {})}
+    out["materialCoverage"] = {
+        **(base.get("materialCoverage") or {}),
+        **(extra.get("materialCoverage") or {}),
+    }
     out["imageQuality"] = {**(base.get("imageQuality") or {}), **(extra.get("imageQuality") or {})}
-    out["wordMaterialOutcomes"] = [*(base.get("wordMaterialOutcomes") or []), *(extra.get("wordMaterialOutcomes") or [])]
-    out["formPlaceholderCleanup"] = {**(base.get("formPlaceholderCleanup") or {}), **(extra.get("formPlaceholderCleanup") or {})}
+    out["wordMaterialOutcomes"] = [
+        *(base.get("wordMaterialOutcomes") or []),
+        *(extra.get("wordMaterialOutcomes") or []),
+    ]
+    out["formPlaceholderCleanup"] = {
+        **(base.get("formPlaceholderCleanup") or {}),
+        **(extra.get("formPlaceholderCleanup") or {}),
+    }
     out["generateBoth"] = True
     return out
 
@@ -433,7 +341,7 @@ def generate_pair(
     word_bindings: list[dict] | None = None,
     word_sources: dict | None = None,
 ) -> dict[str, object]:
-    """先出商务卷，再出技术卷。显式分册或建议分册时裁分商务卷。"""
+    """并发生成商务卷和技术卷，按商务、技术的固定顺序合并结果及错误。"""
     kw = dict(
         catalog_slots=catalog_slots,
         catalog_media=catalog_media,
@@ -442,40 +350,36 @@ def generate_pair(
         word_sources=word_sources,
     )
     # 报价留在商务卷，不另出一册。显式分册优先于识别建议，普通单卷调用保持原样。
-    slice_biz = bool(brief.splitSlice) or (getattr(brief, "volumeAdvice", None) or "").strip() == "split"
+    slice_biz = (
+        bool(brief.splitSlice) or (getattr(brief, "volumeAdvice", None) or "").strip() == "split"
+    )
     biz = brief.model_copy(
         update={"generateVolume": "business", "generateBoth": False, "splitSlice": slice_biz}
     )
     tech = brief.model_copy(
         update={"generateVolume": "technical", "generateBoth": False, "splitSlice": False}
     )
-    # Each volume owns its brief, output path and Document instances.  Submit
-    # both jobs before waiting so CPU/IO work overlaps, then collect in the
-    # historical business/technical order for deterministic merging.
+    # 两卷各自写文件。先提交两个任务再等待，避免先完成的技术卷改变合并顺序。
     pair_started = perf_counter()
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="tender-volume") as pool:
         business_future = pool.submit(generate_bid, biz, **kw)
         technical_future = pool.submit(generate_bid, tech, **kw)
-        results = []
-        failures = []
-        for future in (business_future, technical_future):
-            try:
-                results.append(future.result())
-            except Exception as exc:  # preserve the existing failure surface
-                failures.append(exc)
-                results.append(None)
-    if failures:
-        raise failures[0]
-    business, technical = results
-    logger.info("perf stage=组卷 volumes=business,technical seconds=%.3f", perf_counter() - pair_started)
+    # 退出线程池时两卷都已结束。按业务顺序取结果，确保双失败时优先报告商务卷。
+    business = business_future.result()
+    technical = technical_future.result()
+    logger.info(
+        "perf stage=组卷 volumes=business,technical seconds=%.3f", perf_counter() - pair_started
+    )
     from api.services.tenders.material_intents import sync_material_outcomes
 
-    sync_material_outcomes(brief,biz)
-    sync_material_outcomes(brief,tech)
-    return merge_generated(business,technical)
+    sync_material_outcomes(brief, biz)
+    sync_material_outcomes(brief, tech)
+    return merge_generated(business, technical)
 
 
-def volume_pair_status(vol: str, *, business_ready: bool, technical_ready: bool) -> dict[str, object]:
+def volume_pair_status(
+    vol: str, *, business_ready: bool, technical_ready: bool
+) -> dict[str, object]:
     if (vol or "").strip() == "full":
         return {
             "generateVolume": "full",
@@ -495,19 +399,6 @@ def volume_pair_status(vol: str, *, business_ready: bool, technical_ready: bool)
         "otherVolumeReady": ready,
         "otherVolumeNote": note,
     }
-
-
-def resolve_output_file(file_name: str):
-    from common.errors import AppError, ErrorCode
-
-    name = (file_name or "").strip().replace("\\", "/").split("/")[-1]
-    if not _FILE_RE.match(name):
-        raise AppError(ErrorCode.BAD_REQUEST, "invalid tender file name", status_code=400)
-    path = (tenders_output_dir() / name).resolve()
-    root = tenders_output_dir()
-    if not path.is_relative_to(root) or not path.is_file():
-        raise AppError(ErrorCode.NOT_FOUND, "tender file not found", status_code=404)
-    return path
 
 
 def defaults_payload(extra: list[PlaceholderItem] | None = None) -> dict[str, object]:

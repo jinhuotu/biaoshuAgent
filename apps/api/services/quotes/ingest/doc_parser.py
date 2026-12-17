@@ -85,13 +85,7 @@ def parse(path: str | Path, *, options: dict[str, Any] | None = None) -> list[Li
         text, pages = _pdf_text(source)
     else:
         return []
-    if text:
-        try:
-            from api.services.tenders.document_parser import parse_document_structure
-
-            text = parse_document_structure(text).full_text
-        except Exception:
-            pass
+    # 直接按原文行号记录证据，报价提取无需构建标书章节树。
     lines: list[LineCandidate] = []
     for table_index, rows in enumerate(tables, 1):
         # Section headings are retained as group context by the shared row parser.
