@@ -36,8 +36,8 @@
   已有有效模型/条款结果不被补缺覆盖。模型 `tenderNo` 可以补空，后续标准编号扫描不会覆盖有效编号。
 - `routers/knowledge.py`：上传接口说明增加 `.doc`。
 - 前端 `weitaiAgentui/src/lib/read-file-smart.ts`：同步放开知识库 `.doc` 类型校验与提示，避免页面先行拦截。
-- 更新原有“拒绝 .doc”的过期测试；新增 `tests/test_word_convert.py` 和
-  `tests/test_tender_project_extraction.py`，共 56 项专项测试。
+- 更新原有“拒绝 .doc”的过期测试；新增 `tests/documents/test_word_convert.py` 和
+  `tests/tenders/parsing/test_tender_project_extraction.py`，共 56 项专项测试。
 
 ## 桌面原件验证
 

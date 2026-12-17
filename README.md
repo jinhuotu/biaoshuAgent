@@ -8,6 +8,8 @@
 
 ---
 
+[文档索引](docs/README.md) · [测试说明](tests/README.md) · [脚本说明](scripts/README.md) · [开发约定](AGENTS.md)
+
 ## 能力一览
 
 | 模块 | 状态 | 说明 |
@@ -37,9 +39,10 @@ weitaiAgent/
 ├── packages/common/    # 配置 / JWT / Redis / 统一响应 / 日志
 ├── packages/db/        # SQLAlchemy 模型 + Alembic
 ├── workers/            # 对话 Stream 归档 + 审计/日志滚动
-├── scripts/            # seed_admin / seed_mcp_utility / seed_agents 等
+├── scripts/            # 初始化、资料维护、手动回归、离线发布
+├── tests/              # 按业务分组的自动化回归和样本
 ├── infra/              # docker-compose：MySQL / Redis / Qdrant / OnlyOffice / Whisper
-├── docs/               # 契约文档（如 kb-video-contract.md）
+├── docs/               # 文档索引、标书专题与验收记录
 ├── storage/            # 本地上传与旁路正文（默认，勿提交敏感内容）
 └── logs/               # 按天应用日志（默认）
 ```
@@ -74,7 +77,7 @@ IDE 里 `from api.xxx` 报未解析，多半是源码根未配对，**不等于�
 | 审计 | `/audit/...` |
 | 对话 | `/ai/sessions`、`POST /ai/chat`（SSE） |
 
-默认管理员：`admin` / `Admin@123456`（`scripts/seed_admin.py`）。
+默认管理员：`admin` / `Admin@123456`（`scripts/seed/seed_admin.py`）。
 
 ---
 
@@ -152,9 +155,9 @@ copy .env.example .env
 docker compose -f infra/docker-compose.yml up -d
 poetry install
 poetry run python -m alembic upgrade head
-poetry run python scripts/seed_admin.py
-poetry run python scripts/seed_mcp_utility.py   # 可选
-poetry run python scripts/seed_agents.py        # 可选
+poetry run python scripts/seed/seed_admin.py
+poetry run python scripts/seed/seed_mcp_utility.py   # 可选
+poetry run python scripts/seed/seed_agents.py        # 可选
 poetry run weitai-dev
 # 另开终端：poetry run weitai-chat-worker   # 对话归档（按需）
 ```
@@ -206,6 +209,8 @@ OpenAPI：http://127.0.0.1:8100/docs
 ---
 
 ## 测试
+
+[按模块运行测试](tests/README.md) · [后端脚本及写入范围](scripts/README.md)
 
 ```powershell
 poetry run pytest -q

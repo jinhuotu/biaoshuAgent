@@ -36,7 +36,7 @@
   表内标题对应的锚点放到表前独立标题；缺标题时，仅对已选技术材料按唯一表头定位。
   表头有歧义时不猜锚点，保留该目录子项和“待更新”，并在生成说明中提示。
   重复安装已生成的技术目录不会再次增加封面、目录或标题。
-- `tests/test_tender_subset_toc.py`：新增 20 项验收测试。
+- `tests/tenders/toc/test_tender_subset_toc.py`：新增 20 项验收测试。
 
 目录统一使用右对齐点线制表位；正文标题不重新编号。技术卷总题在没有对应大纲条目时不与
 实际章节混用编号计数。仅发现于正文的标题也参与新目录的统一层级与编号。
@@ -47,10 +47,10 @@
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest `
-  tests/test_tender_subset_toc.py tests/test_tender_outline.py `
-  tests/test_tender_assemble.py tests/test_tender_format.py `
-  tests/test_tender_volume_format.py tests/test_tender_toc_slots.py `
-  tests/test_tender_slice.py -q `
+  tests/tenders/toc/test_tender_subset_toc.py tests/tenders/generation/test_tender_outline.py `
+  tests/tenders/generation/test_tender_assemble.py tests/tenders/forms/test_tender_format.py `
+  tests/tenders/forms/test_tender_volume_format.py tests/tenders/toc/test_tender_toc_slots.py `
+  tests/tenders/generation/test_tender_slice.py -q `
   --basetemp=storage/toc_regression/pytest-release `
   -o cache_dir=storage/toc_regression/cache
 ```

@@ -52,7 +52,7 @@ tender_package/**、routers/tenders.py、TendersView.vue 保持保护，需要�
 任何一次改动前后都必须通过：
 
 ```powershell
-D:\code\LLM\weitaiAgent\.venv\Scripts\python.exe scripts\protected_baseline.py --check
+E:\code\python\weitaiAgent\.venv\Scripts\python.exe scripts\protected_baseline.py --check
 ```
 
 有差异即视为违规。上述任务例外由用户明确授权，修改后必须复核基线并在交付说明中列出变更文件与理由。
@@ -128,6 +128,10 @@ E:\code\python\weitaiAgent\.venv\Scripts\python.exe -c "import ast,pathlib,sys; 
 
 ## 11. 工作方式
 
+用户要求多智能体协作时，按 [协作流程与任务卡](docs/agent-workflow.md) 执行。主代理负责基线、文件归属和最终验收，依次安排 explorer、backend-worker、backend-guardian。每张任务卡仅一个写入者，探索和复核前后核验只读范围。不得用已有失败抵消新增问题。
+
+进度台账在 [docs/progress.md](docs/progress.md)。任何新会话开始前先读台账，核对进行中任务卡的基线与当前工作区，再决定接续哪一步。每张卡 PASS 后由主代理更新台账；worker 和复核代理不得修改台账。
+
 1. 一轮只做一个模块，模块自带测试；不要一次铺开多个模块
 2. 提交前必须：定向 pytest 通过 + 基线检查通过 + import 静态检查通过
 3. 不要重构受保护模块，即使认为它重复或可简化
@@ -142,4 +146,84 @@ $py = "E:\code\python\weitaiAgent\.venv\Scripts\python.exe"
 & $py scripts\protected_baseline.py --check
 ```
 
-`apps/api/services/cablepkg` 尚不存在时，第一步工作是新建该目录，而不是修改任何现有模块。
+`apps/api/services/cablepkg` 目录已存在；新能力在该目录内按第 6 节的模块划分落位，不要为此修改现有模块。
+
+## 13. 接口与数据约定（原 `.cursor/rules/core.mdc`、`python-fastapi.mdc`）
+
+- 接口统一 `{ code, msg, data }`，成功 `code === 0`。成功用 `common.response.ok`，业务失败抛 `AppError(ErrorCode, ...)`，由全局处理器转 JSON；禁止自造响应壳。
+- JSON 字段沿用现有 **camelCase**（如 `baseId`、`createdAt`）；用户可见 `msg` 用中文。未要求时不要改路径、方法、字段名。
+- 路由保持薄，逻辑放 `apps/api/services/`，Pydantic 放 `apps/api/schemas/`。新路由用 `APIRouter(prefix=..., tags=[...])`，在 `api.app.create_app` 以 `settings.api_prefix`（`/api/v1`）挂载。
+- 鉴权依赖用 `api.deps` 的 `CurrentUser` / `AdminUser` / `SuperuserUser` / `DbSession`。上传接口不要用 HTTPBearer，避免 Form 被判未登录。
+- SQLAlchemy 2.0 async + `selectinload`；模型列写中文 `comment`。表结构变更必须加 Alembic 迁移。请求路径不要写 `chat_messages`（对话热路径走 Redis）。
+- LLM 运行时不读 `.env` 的 `LLM_*`，走模型管理；知识库入库/RAG 需要已启用的 Embedding。
+- 导入用 `api` / `common` / `db` / `workers`（Poetry `packages.from`）；IDE 标红不等于写错。
+- 禁止从 zhongji 迁入窑炉 / 铸造 / SCADA / 数据治理等行业业务。禁止提交 `.env`、密钥、OCR/LLM Key。
+- 改 API 后提醒用户重启服务（无 `--reload`），否则新路由会 404。
+
+```python
+# ❌ 自造响应
+return {"success": True, "result": item}
+
+# ✅
+from common.response import ok
+from common.errors import AppError, ErrorCode
+return ok(item.model_dump())
+raise AppError(ErrorCode.NOT_FOUND, "知识库不存在", status_code=404)
+```
+
+## 14. 测试约定
+
+- 测试放 `tests/`，优先不连真实 MySQL/Qdrant；异步测试加 `@pytest.mark.asyncio`。
+- 新增逻辑必须有对应测试，定向命令形如 `& $py -m pytest tests/<domain> -q`。
+
+## 15. 代码风格（原 `.cursor/rules/code-style.mdc`）
+
+正确性优先：分支、边界、错误码、接口契约必须对。下面只约束“长相”，不得借机删校验或写错逻辑。
+
+- 先改现有函数/文件；新逻辑能放进相邻模块就不要新建一大坨。单次补丁宁短不长。
+- 对外字段、schema、URL 跟现有契约；局部变量允许 `n`、`ok`、`rows`、`item` 这类短名，不要满屏 `handleXxx` / `processXxxData`。
+- 注释能不写就不写：禁止函数头八股、逐步讲解、复述代码。只有不明显的坑（时区、权限、兼容旧字段）才在旁边写半句；不要每个 `def` 都写 docstring。
+- 允许少量重复、临时变量、早 return；不要为了“优雅”硬抽一层，也不要为对齐把参数排成表格或整文件重新格式化。
+- 不要无脑 try/except：只包真会失败且能处理的地方，预料中的业务错误继续抛 `AppError`。禁止 `except Exception: pass`、捕获后只 log 再空过。
+- 排查痕迹最多留一两处注释掉的 `print` / `logger.debug`，不要打印 token、密码、密钥。
+
+```python
+# ❌ 模板腔
+async def handle_document_review_process(document_id: str) -> None:
+    """处理文档审核流程。"""
+    try:
+        return await perform_review_operation(document_id)
+    except Exception:
+        pass
+
+# ✅
+async def review_doc(db, doc_id: str, action: str) -> None:
+    doc = await load_doc(db, doc_id)
+    if doc is None:
+        raise AppError(ErrorCode.NOT_FOUND, "文档不存在", status_code=404)
+    # 已通过的不能再拒，避免检索里来回晃
+    if doc.review_status == "approved" and action == "reject":
+        raise AppError(ErrorCode.CONFLICT, "已通过文档不可驳回", status_code=409)
+    await apply_review(db, doc, action)
+```
+
+回复要求：面向用户时一两句说清改了什么（以及是否需要重启 API），不复述代码。子代理向编排者汇报时，按其角色定义中的报告格式输出改动文件与验收结果，以便门禁代理核对。
+
+## 16. 问题处理与修复授权
+
+发现问题和修改代码是两件事。任何代理在执行任务卡时发现卡外问题，一律只记录，不修改。
+
+| 级别 | 判定 | 处理 |
+|---|---|---|
+| P0 | 验收命令失败、接口契约不符、触碰受保护路径、可能丢数据或写错库 | 当前卡内必须修 |
+| P1 | 卡内路径、有可复现输入、行为与契约不符 | 写入报告"待确认"清单，用户确认后另开一张卡 |
+| P2 | 需特殊输入 / 并发 / 时序 / 空值才触发，且不在契约范围内 | 追加到 `tmp/agents/findings.md`，不修，不影响 PASS |
+| P3 | 改进建议、可能的边界问题 | 不记录，不提 |
+
+修复类任务卡必须遵守：
+
+1. 一卡一问题；先写出能复现该问题的失败测试，再改代码。写不出失败测试的不算缺陷。
+2. 验收 = 该测试由红转绿，且原有定向测试不回归。
+3. 修复不得顺带重构，不得改动与该问题无关的文件。
+4. 不做"预防性"修改：没有失败测试证明需要的校验、兜底、兼容分支，不要加。
+5. 报告中的每个问题必须附：触发输入、期望 vs 实际、复现命令；三者缺一直接按 P3 处理。

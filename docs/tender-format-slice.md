@@ -76,7 +76,7 @@
 
 1. 改 `slice_rules.py` 顶部常量。
 2. 把新值写进本文第 3 节。
-3. 跑 `poetry run pytest tests/test_tender_slice.py tests/test_tender_format.py::test_word_template_keeps_format_and_plain_toc -q`。
+3. 跑 `poetry run pytest tests/tenders/generation/test_tender_slice.py tests/tenders/forms/test_tender_format.py::test_word_template_keeps_format_and_plain_toc -q`。
 4. 重启 API 后再上传 Word。旧的 `docx` / `pdf` / `aliyun` 标记不会当成现成截件。
 
 ---

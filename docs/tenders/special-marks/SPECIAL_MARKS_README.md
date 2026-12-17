@@ -7,7 +7,7 @@
 ### 1. 运行测试
 
 ```bash
-python -m pytest tests/test_tender_special_marks.py -v
+python -m pytest tests/tenders/parsing/test_tender_special_marks.py -v
 ```
 
 预期输出：
@@ -83,10 +83,10 @@ notes = apply_anonymous_tech_format(doc, brief)
 
 ```bash
 # 运行所有特殊标记测试
-python -m pytest tests/test_tender_special_marks.py -v
+python -m pytest tests/tenders/parsing/test_tender_special_marks.py -v
 
 # 运行特定测试
-python -m pytest tests/test_tender_special_marks.py::test_three_level_marks -v
+python -m pytest tests/tenders/parsing/test_tender_special_marks.py::test_three_level_marks -v
 ```
 
 ## 代码变更
@@ -100,7 +100,7 @@ python -m pytest tests/test_tender_special_marks.py::test_three_level_marks -v
 
 ### 新增的文件
 - `apps/api/services/tenders/signature_check.py` - 签章校验+采购政策
-- `tests/test_tender_special_marks.py` - 功能测试
+- `tests/tenders/parsing/test_tender_special_marks.py` - 功能测试
 
 ## 验收标准
 
