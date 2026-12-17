@@ -11,7 +11,7 @@
   - Args: scripts/mcp_utility_server.py  → 相对仓库根（可用 ${WEITAI_ROOT}）
 
 用法：
-  poetry run python scripts/seed_mcp_utility.py
+  poetry run python scripts/seed/seed_mcp_utility.py
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import os
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages"))
 sys.path.insert(0, str(ROOT / "apps"))
 

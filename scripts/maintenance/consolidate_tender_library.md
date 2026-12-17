@@ -5,13 +5,13 @@
 在后端虚拟环境运行：
 
 ```powershell
-.venv/Scripts/python.exe scripts/consolidate_tender_library.py
+.venv/Scripts/python.exe scripts/maintenance/consolidate_tender_library.py
 ```
 
 核对“将迁移/将删除”明细及 `planHash` 后执行：
 
 ```powershell
-.venv/Scripts/python.exe scripts/consolidate_tender_library.py --commit --expected-plan <planHash> --mysql-container <MySQL容器名> --backup-dir <独立备份目录>
+.venv/Scripts/python.exe scripts/maintenance/consolidate_tender_library.py --commit --expected-plan <planHash> --mysql-container <MySQL容器名> --backup-dir <独立备份目录>
 ```
 
 提交前备份完整数据库和 storage，并校验文件哈希。备份目录必须位于 storage 外；存在活动入库任务、不可读原件、目标冲突或计划变化时停止执行。先复制并验证文件，再提交数据库事务，最后清理不再引用的旧路径和向量。
@@ -19,7 +19,7 @@
 向量库不可用时保留 `pending-cleanup.json`，数据库和已校验原件不丢失。服务恢复后重放清理：
 
 ```powershell
-.venv/Scripts/python.exe scripts/consolidate_tender_library.py --commit --resume <原备份目录>
+.venv/Scripts/python.exe scripts/maintenance/consolidate_tender_library.py --commit --resume <原备份目录>
 ```
 
 重放前再次核对数据库与文件状态；向量清理结果写入 `cleanup-result.json`。完成后再次默认运行，create/update/delete/move 应全部为 0。保留备份，避免误删其他资料。

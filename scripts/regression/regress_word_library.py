@@ -8,7 +8,7 @@ import sys
 from collections import Counter
 sys.stdout.reconfigure(encoding="utf-8")
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "apps"), str(ROOT / "packages")]
 
 from docx import Document

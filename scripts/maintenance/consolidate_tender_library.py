@@ -1,8 +1,8 @@
 """One-time, backup-first consolidation. Default invocation is strictly read-only.
 
 Run from any directory with the configured environment:
-  python scripts/consolidate_tender_library.py
-  python scripts/consolidate_tender_library.py --commit --mysql-container <name>
+  python scripts/maintenance/consolidate_tender_library.py
+  python scripts/maintenance/consolidate_tender_library.py --commit --mysql-container <name>
 
 No business service that seeds, migrates or deletes library data is invoked.
 Files are copied and verified before the DB transaction; old copies are removed
@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import uuid
 import zipfile
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 for folder in ('apps', 'packages'):
     sys.path.insert(0, str(ROOT / folder))
 

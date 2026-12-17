@@ -13,7 +13,7 @@
   poetry run python scripts/mcp_utility_server.py
 
 注册到库（幂等）：
-  poetry run python scripts/seed_mcp_utility.py
+  poetry run python scripts/seed/seed_mcp_utility.py
 """
 
 from __future__ import annotations

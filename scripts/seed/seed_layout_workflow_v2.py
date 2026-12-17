@@ -4,7 +4,7 @@
 PDF/截图用「图纸附件」挂到对应案例卡，不要 OCR 进向量。
 
 用法：
-  python scripts/seed_layout_workflow_v2.py
+  python scripts/seed/seed_layout_workflow_v2.py
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import asyncio
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages"))
 sys.path.insert(0, str(ROOT / "apps"))
 

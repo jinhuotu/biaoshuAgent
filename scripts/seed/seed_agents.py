@@ -6,7 +6,7 @@
   - 若库中已有知识库，会绑定第一个（可选）
 
 用法：
-  poetry run python scripts/seed_agents.py
+  poetry run python scripts/seed/seed_agents.py
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import asyncio
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages"))
 sys.path.insert(0, str(ROOT / "apps"))
 

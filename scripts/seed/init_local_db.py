@@ -3,7 +3,7 @@
 仅用于没有 MySQL 的开发 / 演示环境；正式环境仍使用 Alembic 迁移。
 
 用法：
-  .venv/bin/python scripts/init_local_db.py
+  .venv/bin/python scripts/seed/init_local_db.py
 """
 
 from __future__ import annotations
@@ -14,10 +14,10 @@ import pkgutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages"))
 sys.path.insert(0, str(ROOT / "apps"))
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import db.models as models_package  # noqa: E402
 from db.base import Base  # noqa: E402
