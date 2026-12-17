@@ -41,11 +41,23 @@ htmlcov/
 # 测试每次运行会在这里生成 quote-ingest-*、bad-pack-* 等目录
 tmp/
 .pytest-*/
+/.tmp/
+/pytest-cache-files-*/
 
 # Local storage placeholders
 data/
 uploads/
-storage/
+# 用 storage/* 而非 storage/，否则下面的例外无法生效
+storage/*
+# 例外：保留基准数据（AGENTS.md 规定为只读基线）
+!storage/baselines/
+
+# AI 编码助手的本地状态（.cursor 规则是团队共享的，保留跟踪）
+.codex/
+.local-python/
+
+# Node 依赖（MCP stdio 用 npx 时会在此落包）
+node_modules/
 
 # Logs
 *.log
