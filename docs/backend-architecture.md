@@ -158,14 +158,14 @@
 
 ```mermaid
 flowchart TD
-    A["通用标书 /tenders/generate"] --> R["records 创建草稿"]
+    A["历史模型记录 /tenders/records/{id}/regenerate"] --> R["records.regenerate_from_record"]
     R --> P["records.prepare_and_generate"]
     W["工作台项目生成"] --> P
     F["融合正式生成，已确认模板和资料"] --> P
     P -->|普通生成| G["generate_bid 或 generate_pair"]
     P -->|confirmed_batch| C["ConfirmedBatch.assemble"]
     G --> D["VolumeDocument 写入与终检"]
-    B["普通 /bid-gen 任务"] --> S["BidGenService.generate"]
+    B["历史普通 /bid-gen 任务"] --> S["BidGenService.generate"]
     S --> H["task_bridge.register_result"]
     C -->|融合正式结果| H
     T["/tender-package"] --> K["PackageStore 和向导状态"]
@@ -174,13 +174,13 @@ flowchart TD
 ### 通用标书与工作台
 
 1. [通用路由](../apps/api/routers/tenders.py) 的 `/parse-invitation` 进入 [extract.parse_invitation](../apps/api/services/tenders/extract.py)。抽取文本、模型分块、本地结构解析和字段补充要分开排查。格式章识别可继续查看 [pdf_format](../apps/api/services/tenders/pdf_format.py) 与 [slice_rules](../apps/api/services/tenders/slice_rules.py)。
-2. 正式调用 `/generate` 时，[records.py](../apps/api/services/tenders/records.py) 的 `create_record_from_generate` 负责流程入口，`_generate_for_record` 处理演示开关与公司范围，`prepare_and_generate` 负责校验、资料匹配、草稿准备和分卷。演示路径可能直接返回预置文件。
-3. [技术工作台](../apps/api/routers/tender_workbench.py) 先按用户、项目和修订号取状态，检查原件与附件后，将 `saved_chapters_only=True` 和本项目附件传给相同的准备函数。生成后更新工作台项目的 output，不能假定它也走通用的草稿创建步骤。
-4. 通用生成返回后，`_create_record_from_generate` 创建 `TenderRecord` 草稿并提交，再调度归档。排查“文件存在但记录看不见”时，分开核对文件、草稿状态、下载定稿和数据库提交。
+2. 旧模型新建接口 `POST /tenders/generate` 已停用，返回 HTTP 410。历史记录通过 `POST /tenders/records/{id}/regenerate` 调用 [records.py](../apps/api/services/tenders/records.py) 的 `regenerate_from_record`。入口核对所有权、审批锁和任务来源后，调用 `_generate_for_record` 处理演示开关与公司资料范围。
+3. [技术工作台](../apps/api/routers/tender_workbench.py) 先按用户、项目和修订号取状态，检查原件与附件后，将 `saved_chapters_only=True` 和本项目附件传给 `prepare_and_generate`。该函数负责校验、资料匹配、草稿准备和分卷。生成后更新工作台项目的 output。
+4. 历史记录重新生成时更新原 `TenderRecord` 的文件并保留工作流状态。提交后按卷清理旧文件和评分结果，再调度归档。
 
 ### 普通任务与融合任务
 
-- [bid_gen 路由](../apps/api/routers/bid_gen.py) 调用 [BidGenService.create_task](../apps/api/services/bidgen/service.py)。归档入口在 [archive.py](../apps/api/services/bidgen/archive.py)，解析入口在 [tender_parser.py](../apps/api/services/bidgen/tender_parser.py)。任务状态为 `<storage_root>/bidgen/tasks/<user>/<task>/state.json`，保存时先写暂存文件再替换。
+- [bid_gen 路由](../apps/api/routers/bid_gen.py) 新建只允许融合模式，显式指定 `fusion=false` 返回 HTTP 422。上传时调用 [BidGenService.create_task](../apps/api/services/bidgen/service.py)。归档入口在 [archive.py](../apps/api/services/bidgen/archive.py)，解析入口在 [tender_parser.py](../apps/api/services/bidgen/tender_parser.py)。任务状态为 `<storage_root>/bidgen/tasks/<user>/<task>/state.json`，保存时先写暂存文件再替换。
 - 普通任务由 `BidGenService.generate` 组织 [章节组合](../apps/api/services/bidgen/composer.py)、[Word 渲染](../apps/api/services/bidgen/word_writer.py)、评分检查、风险报告和 ZIP。它有自己的组合及写入过程，改通用卷的排版未必影响这条路径。
 - 融合路径先经 [fusion](../apps/api/services/bidgen/fusion.py) 准备模板和资料。正式生成会校验问题列表与确认令牌。带 `confirmed_batch` 的请求在 `prepare_and_generate` 顶部提前返回，走 [ConfirmedBatch.assemble](../apps/api/services/tenders/confirmed_form.py)，不会继续执行普通单卷组装。
 - [task_bridge.register_result](../apps/api/services/bidgen/task_bridge.py) 将产物快照和工作记录关联。它在提交失败时回滚并清理本次快照，提交成功后清理旧快照。任务 JSON、输出文件和记录表是三处不同的状态，重试前应逐一核对。
@@ -213,7 +213,7 @@ flowchart TD
 
 ### 压缩包和电缆
 
-[压缩包路由](../apps/api/routers/tender_package.py) 使用 [PackageStore](../apps/api/services/tender_package/web.py) 维护向导状态和修订号。[电缆结构化路由](../apps/api/routers/cablepkg.py) 提供试导入与应用入口。需求取值与证据门槛看 [derive](../apps/api/services/cablepkg/derive.py) 和 [gate](../apps/api/services/cablepkg/gate.py)。通用 Word 生成还会调用电缆模块中已有的表单清理、资料复用和图像检查工具。
+[压缩包路由](../apps/api/routers/tender_package.py) 使用 [PackageStore](../apps/api/services/tender_package/web.py) 维护向导状态和修订号。标准版抽离与生成直接使用 [共享工具](../apps/api/services/tender_shared/) 完成原表核对、分页、图片质量检查、资料绑定、评分来源提取和 Word 资料装配。`cablepkg` 中的六个旧路径仅转发历史导入。
 
 这些模块没有全部使用同一套任务模型。扩展嵌套包时，先确认原路径、父包、分包、资料范围和交付清单如何传递，不应假定所有入口已实现统一的 PackageTree 或 DeliveryManifest。保护范围与适配器白名单见 [AGENTS.md](../AGENTS.md)。
 
@@ -414,7 +414,7 @@ flowchart TD
 - [assemble_bid_docx](../apps/api/services/tenders/assemble.py) 713 行，[parse_invitation](../apps/api/services/tenders/extract.py) 507 行，[文档段落填充](../apps/api/services/tenders/document.py) 417 行，`_prepare_and_generate` 406 行。一次改动经常同时穿过数据补充、外部调用与文件写入，出错后难以判断哪一步已经落盘。
 - [task_bridge](../apps/api/services/bidgen/task_bridge.py) 读通用标书记录状态，[records](../apps/api/services/tenders/records.py) 反向调用任务快照和证据检查。[知识库分类](../apps/api/services/knowledge/classify.py) 也使用标书主体规则。双向引用增加独立测试成本，局部导入只能推迟加载。
 - [AI 路由](../apps/api/routers/ai.py) 中 `ai_chat` 372 行，其中嵌套的事件生成器 329 行。流式返回、召回、工具调用、异常与消息保存共享上下文，必须分别验证正常完成、客户端取消和工具失败。
-- 本地加载 FastAPI 的 OpenAPI 得到 190 条路径。电缆路由文件还声明了 `score_router`，但应用只注册了 `cablepkg.router`，接口表未见 `/cablepkg/score-check`。是否应开放需要核对产品入口、权限和接口测试，本轮未改路由。
+- 电缆结构化试导入和应用接口已下线，未挂载的专项评分路由也已移除。[路由回归](../tests/core/test_cable_retirement.py) 验证标准版和压缩包向导仍可用。
 
 ## 如何复查后端依赖
 

@@ -12,7 +12,7 @@
 | 特殊条款、签章与采购政策如何判定 | [条款分类](../apps/api/services/tenders/classifier.py) · [签章与政策](../apps/api/services/tenders/signature_check.py) | [特殊标记](../tests/tenders/parsing/test_tender_special_marks.py) |
 | 目录层级、编号和原版格式如何处理 | [目录补全](../apps/api/services/tenders/native_format.py) · [编号规则](../apps/api/services/tenders/format_rules.py) · [子集目录](tender-subset-toc.md) | [目录测试](../tests/tenders/toc/) |
 | 如何定位 Word 转换与格式章截取问题 | [旧版 Word 与项目事实](tender-doc-project-extraction.md) · [格式章截取](tender-format-slice.md) | [文档转换](../tests/documents/) · [表单格式](../tests/tenders/forms/) |
-| 统一标书和压缩包如何验证 | [统一生成](../apps/api/services/bidgen/) · [电缆模块](../apps/api/services/cablepkg/) | [统一生成测试](../tests/bidgen/) · [解包测试](../tests/tenders/parsing/test_package_unpack.py) |
+| 统一标书和压缩包如何验证 | [统一生成](../apps/api/services/bidgen/) · [共享工具](../apps/api/services/tender_shared/) | [统一生成测试](../tests/bidgen/) · [解包测试](../tests/tenders/parsing/test_package_unpack.py) |
 
 其他资料包括[知识库视频契约](kb-video-contract.md)、[专项验证记录](verification/)和[功能计划](superpowers/plans/)。
 

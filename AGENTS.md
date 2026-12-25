@@ -6,11 +6,11 @@
 
 ## 1. 产品目标与任务边界
 
-本项目构建统一标书生成引擎，保留现有商务标和技术标主流程，并逐步支持普通文件、单层压缩包、压缩包套压缩包以及包含分包的行业标书。
+当前开发范围是标准版商务标和技术标的抽离与生成。保留普通文件、单层和嵌套压缩包、分包输入的兼容性。
 
-电缆标书是统一引擎的一种复杂输入结构，不得为了电缆场景新建一套与现有技术标流程完全割裂的生成器。主流程应保持：上传、解析、分类、资料匹配、生成、装配和交付验证。
+主流程包括上传、解析分类、抽离招标原表与评分要求、匹配资料、填报、生成装配和交付验证。产出止于端口文件、填报数据和交付清单，不做平台自动上传。
 
-当前重点是技术标优化；商务标已有流程默认保持兼容。产出止于端口文件、填报数据和交付清单，不做平台自动上传。
+电缆专项实现和接口已下线。标准版任务无需准备电缆基准数据。共享工具仍按实际影响范围测试，任何实际运行的失败都应如实记录。
 
 ## 2. 总体架构原则
 
@@ -59,16 +59,9 @@ E:\code\python\weitaiAgent\.venv\Scripts\python.exe scripts\protected_baseline.p
 
 ## 6. 新代码位置
 
-```
-apps/api/services/cablepkg/
-├── model.py        Requirement / Fact / Response / EvidenceLevel
-├── semantics.py    需求值解析（电缆专用语法）
-├── derive.py       R1–R5 取值规则
-├── gate.py         可投标闸门（证据等级）
-├── consistency.py  否决项自查
-├── ports.py        端口产物 + manifest
-└── adapters.py     唯一的跨模块出口（见第 5 节）
-```
+标准版在 `apps/api/services/bidgen/` 和 `apps/api/services/tenders/` 的现有职责内扩展，测试放在 `tests/bidgen/` 或 `tests/tenders/` 对应领域。分页、原表核对、资料绑定、Word 资料装配、图片质量和评分来源由 `apps/api/services/tender_shared/` 提供，继续纳入标准版验收。`cablepkg` 中对应的六个旧路径仅用于兼容历史导入。
+
+电缆专项适配器已移除。第 7–10 节的导入边界、历史适配器白名单、证据红线和只读保护继续有效。静态导入检查每轮都执行，无需读取电缆数据。
 
 ## 7. import 规则
 
@@ -128,7 +121,13 @@ E:\code\python\weitaiAgent\.venv\Scripts\python.exe -c "import ast,pathlib,sys; 
 
 ## 11. 工作方式
 
-用户要求多智能体协作时，按 [协作流程与任务卡](docs/agent-workflow.md) 执行。主代理负责基线、文件归属和最终验收，依次安排 explorer、backend-worker、backend-guardian。每张任务卡仅一个写入者，探索和复核前后核验只读范围。不得用已有失败抵消新增问题。
+主代理接到自然语言需求时，主动读取 [项目开发技能](.agents/skills/weitai-development/SKILL.md) 并决定分工，用户无需指定流程或准备提示词。只读请求保持只读，明确的低风险单模块修改由主代理直接处理，保留本文件的全部适用检查。子代理只执行分配的职责，不再调度。
+
+每次启动子智能体前，主代理都要先在对话中向用户说明中文角色名、与界面对应的任务名和本次具体职责。并行启动时逐个列明，重试、替补和独立复核也要提示。例如「即将启动代码分析师（Fix4 scan），负责只读排查 4 项测试失败的原因。」
+
+协作任务由主代理独占正式验收。每卡只读探索最多 1 轮，首次验收后仅凭新证据追加最多 2 次重验，独立复核最多 2 轮。相同失败连续 2 次无进展或剩余次数不足时，停止自动处理，保留现场和待验收记录，报告阻塞。跨会话、重派和替补沿用原卡计数，不得换卡重置。只有本卡 P0 可以在授权范围内修复，卡外问题不扩展处理。按[协作流程](docs/agent-workflow.md)核实完整证据，独立通过并完成必要记录后立即停止，不再查找其他问题。
+
+跨仓、跨模块、契约、权限、持久化、标书生成与交付等复杂或高风险改动，以及用户明确要求协作时，主代理须主动调用子代理，按 [协作流程与任务卡](docs/agent-workflow.md) 执行。主代理负责基线、文件归属和最终验收，依次安排 explorer、backend-worker、backend-guardian。每张任务卡仅一个写入者，探索和复核前后核验只读范围。不得用已有失败抵消新增问题。
 
 进度台账在 [docs/progress.md](docs/progress.md)。任何新会话开始前先读台账，核对进行中任务卡的基线与当前工作区，再决定接续哪一步。每张卡 PASS 后由主代理更新台账；worker 和复核代理不得修改台账。
 
@@ -140,13 +139,16 @@ E:\code\python\weitaiAgent\.venv\Scripts\python.exe -c "import ast,pathlib,sys; 
 
 ## 12. 验证命令
 
+按任务选择定向用例和相关回归。以下以标准版原表抽离与生成为例，仍须执行第 11 节适用的全部检查。
+
 ```powershell
 $py = "E:\code\python\weitaiAgent\.venv\Scripts\python.exe"
-& $py -m pytest apps/api/services/cablepkg -q
+& $py -m pytest tests/bidgen/test_bidgen_fusion.py tests/bidgen/test_bidgen_history.py -q
+& $py -B -c "from scripts.maintenance.agent_workflow import ensure_imports; ensure_imports()"
 & $py scripts\protected_baseline.py --check
 ```
 
-`apps/api/services/cablepkg` 目录已存在；新能力在该目录内按第 6 节的模块划分落位，不要为此修改现有模块。
+默认测试范围见 [测试说明](tests/README.md)。验证接口下线与历史导入兼容时执行 `& $py -m pytest tests/core/test_cable_retirement.py tests/tenders/test_shared_tools.py -q`。不得跳过任务卡指定的测试。
 
 ## 13. 接口与数据约定（原 `.cursor/rules/core.mdc`、`python-fastapi.mdc`）
 
@@ -227,3 +229,5 @@ async def review_doc(db, doc_id: str, action: str) -> None:
 3. 修复不得顺带重构，不得改动与该问题无关的文件。
 4. 不做"预防性"修改：没有失败测试证明需要的校验、兜底、兼容分支，不要加。
 5. 报告中的每个问题必须附：触发输入、期望 vs 实际、复现命令；三者缺一直接按 P3 处理。
+
+没有任务卡的普通对话同样适用：只回答用户提出的问题，不主动列出用户未问到的问题、边界情况或改进建议。用户明确要求审查时，审查结果按上表分级输出，只报告，不修改代码；修改需用户确认后另开任务卡。
