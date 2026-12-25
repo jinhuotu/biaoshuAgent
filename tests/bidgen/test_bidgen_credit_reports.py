@@ -115,6 +115,7 @@ def test_broken_pdf_has_visible_failure_instead_of_disappearing(tmp_path):
 def test_generate_refreshes_actual_library_without_opening_profile_first(tmp_path, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from sqlalchemy import BigInteger, Integer, MetaData
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from api.deps import get_current_user
     from api.routers.bid_gen import router
@@ -131,8 +132,14 @@ def test_generate_refreshes_actual_library_without_opening_profile_first(tmp_pat
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     async def seed():
+        metadata = MetaData()
+        for table in Base.metadata.tables.values():
+            clone = table.to_metadata(metadata)
+            for key in clone.primary_key:
+                if isinstance(key.type, BigInteger):
+                    key.type = Integer()
         async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
+            await connection.run_sync(metadata.create_all)
         async with sessions() as session:
             base = KnowledgeBase(public_id='tenderlib01', name='投标资料库', purpose='asset', status='active')
             session.add(base)
@@ -149,7 +156,9 @@ def test_generate_refreshes_actual_library_without_opening_profile_first(tmp_pat
     store.save(profile)
     app = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1, is_superuser=True, roles=[])
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=1, username='test', is_superuser=True, roles=[],
+    )
 
     async def session_override():
         async with sessions() as session:
@@ -172,7 +181,12 @@ def test_generate_refreshes_actual_library_without_opening_profile_first(tmp_pat
         with TestClient(app) as client:
             created = client.post('/bid-gen/tasks', files={'file': ('招标文件正文.docx', source.getvalue())})
             assert created.status_code == 200
-            task_id = created.json()['data']['id']
+            assert created.json()['data']['mode'] == 'fusion'
+            # 用独立旧任务验证重新生成时仍能匹配信用报告。
+            original = tmp_path / '旧任务.docx'
+            original.write_bytes(source.getvalue())
+            service = BidGenService(tmp_path, 1)
+            task_id = service.create_task('招标文件正文.docx', original, fusion=False)['id']
             response = client.post(f'/bid-gen/tasks/{task_id}/generate', json={})
             assert response.status_code == 200
             business = next(file for file in response.json()['data']['result']['files'] if file['key'] == 'business')

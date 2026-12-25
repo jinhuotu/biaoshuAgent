@@ -83,7 +83,7 @@ def _insert_drawings_after(
 ) -> tuple[Paragraph, int]:
     """按排版尺寸准备高清图纸并嵌入。"""
 
-    from api.services.cablepkg.image_quality import image_png
+    from api.services.tender_shared.image_quality import image_png
     from api.services.tenders.placeholders import _render_pdf_page_jpeg
 
     inserted = 0

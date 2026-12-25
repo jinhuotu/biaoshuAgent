@@ -107,7 +107,7 @@ def _fresh_material_plan(decision, scopes):
 
 def material_name(title):
     """Reject unnamed fragments without an industry-specific admission list."""
-    from api.services.cablepkg.word_materials import material_title_valid
+    from api.services.tender_shared.word_materials import material_title_valid
 
     if not material_title_valid(title):
         return ""
@@ -712,7 +712,7 @@ def _assign_owners(
         head, body, hit = best
         # Format presence is separate from response completeness. Never ask for
         # a second copy of a table already supplied by this exact section.
-        from api.services.cablepkg.form_reconcile import form_at_heading, title_kind
+        from api.services.tender_shared.form_reconcile import form_at_heading, title_kind
 
         form_kind = title_kind(slot.title)
         if form_kind and form_at_heading(doc, head, form_kind, excluded=protected_directory):
@@ -758,6 +758,23 @@ def plan_materials(doc, slots, media, scopes, protected, auth_enabled, notes):
     catalog, auth_heads, hints = _discover_requests(
         doc, scopes, details, kinds, catalog, aliases, auth_enabled
     )
+    # 保函和回单均可满足保证金要求，先保留原表已经识别的凭证。
+    if "bond" not in catalog and not any(
+        _standard_material_family(slot) == "bond" for slot in catalog.values()
+    ):
+        for head, _, _ in scopes:
+            kind, heading, text, _ = details[head]
+            if head in blocked or kind != "B" or heading != "投标保证金":
+                continue
+            if re.search(
+                r"免[交缴]|不收取|不要求(?:提交|缴纳)|(?:无需|无须|不用)(?:提供|缴纳|提交)",
+                text,
+            ):
+                continue
+            catalog["bond"] = PlaceholderItem(
+                key="bond", title="投标保证金凭证", attachToSection=_heading_text(head)
+            )
+            break
     plans = _assign_owners(
         doc, scopes, details, blocked, protected, catalog, auth_heads, hints, notes
     )

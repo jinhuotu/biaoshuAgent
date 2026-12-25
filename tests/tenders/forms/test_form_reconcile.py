@@ -3,7 +3,7 @@ import pytest
 from docx import Document
 from docx.oxml import OxmlElement
 
-from api.services.cablepkg.form_reconcile import reconcile_form_placeholders, table_digest
+from api.services.tender_shared.form_reconcile import reconcile_form_placeholders, table_digest
 
 
 def box(doc, title='技术偏差表'):
@@ -217,3 +217,24 @@ def test_user_generated_document_keeps_original_tables_and_removes_same_form_fra
     assert {'货物清单单价分析表','商务偏差表','技术偏差表'}<=titles
     assert [table._tbl.xml for table in doc.tables]==original
     assert any('所需材料：资格预审合格通知书' in p.text for p in doc.paragraphs)
+
+
+def test_visible_prompts_preserve_only_framed_material_labels():
+    from api.services.tenders.word_cleanup import clean_visible_prompts
+
+    doc = Document()
+    doc.add_heading("证明文件", 1)
+    framed = doc.add_paragraph()
+    framed.add_run("对应 工程业绩；").bold = True
+    framed.add_run("所需材料：合同").italic = True
+    framed._p.get_or_add_pPr().append(OxmlElement("w:pBdr"))
+    original = framed._p.xml
+    plain = doc.add_paragraph("对应 工程业绩；所需材料：合同")
+    prompt = doc.add_paragraph("状态：待投标人确认")
+    prompt._p.get_or_add_pPr().append(OxmlElement("w:pBdr"))
+
+    clean_visible_prompts(doc)
+
+    assert framed._p.xml == original
+    assert plain.text == "本表后附：合同扫描件。"
+    assert prompt._p.getparent() is None

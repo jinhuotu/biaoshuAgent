@@ -309,10 +309,17 @@ async def test_private_preview_does_not_replace_official_version(trial):
     for f in draft["files"]:
         response = await bid_gen.fusion_draft_file(ident, draft["version"], f["name"], user, db)
         out = Document(response.path)
-        assert "禁止投标" in out.paragraphs[0].text
+        header = out.sections[0].header
+        assert header._element.xpath(".//w:txbxContent//w:t/text()") == [
+            "内部预览草稿 · 未经确认 · 禁止投标"
+        ]
+        assert "禁止投标" not in out.paragraphs[0].text
         if "报价表" in f["label"]:
-            assert out.paragraphs[2].text == "投标总价（元）：________"
+            assert out.paragraphs[0].text == "报价原表 Q-19"
+            assert out.paragraphs[1].text == "投标总价（元）：________"
         else:
+            assert header.paragraphs[0].text == "采购人专用格式 WT-27"
+            assert out.sections[0].footer.paragraphs[0].text == "原表页脚 F-17"
             assert out.tables[0].cell(0, 1).text == "待核对项目"
             assert not list(out.element.body.iter(qn("a:blip")))
         with pytest.raises(HTTPException):
@@ -380,6 +387,10 @@ async def test_same_instruction_keeps_distinct_drawing_slots_and_official_anchor
     row = await task_bridge.find_record(db, ident)
     output = Document(task_bridge.snapshot_file(row, result["files"][0]["name"]))
     assert "禁止投标" not in output.paragraphs[0].text
+    assert all(
+        "禁止投标" not in part.blob.decode("utf8")
+        for part in output.part.package.parts if str(part.partname).startswith("/word/header")
+    )
     start = next(i for i, p in enumerate(output.paragraphs) if "递交网络计划图" in p.text)
     end = next(i for i, p in enumerate(output.paragraphs) if "签字盖章处" in p.text)
     photos = [output.part.related_parts[el.get(qn("r:embed"))].blob

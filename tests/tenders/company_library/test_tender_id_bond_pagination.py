@@ -68,3 +68,35 @@ def test_placeholder_page_break_only_when_current_page_is_full(lines,expected):
         node=node.getnext()
     assert breaks==expected
     assert stop.paragraph_format.page_break_before is None
+
+
+@pytest.mark.parametrize(
+    "heading, instruction, expected",
+    [
+        ("四、投标保证金", "按采购文件规定办理。", 1),
+        ("投标保证金", "本项目免缴投标保证金。", 0),
+        ("投标保证金", "本次投标不收取保证金。", 0),
+        ("投标保证金退还申请", "请填写收款账号。", 0),
+    ],
+)
+def test_omitted_bond_respects_source_chapter(heading, instruction, expected):
+    import hashlib
+
+    doc = Document()
+    doc.add_paragraph(heading, style="Heading 1")
+    source = doc.add_paragraph(instruction)
+    stop = doc.add_paragraph("报价表", style="Heading 1")
+    original = source._p.xml, stop._p.xml
+    append_section_materials(doc, [], {}, [])
+    nodes = list(doc.element.body)
+    items = nodes[nodes.index(source._p) + 1:nodes.index(stop._p)]
+    labels = ["".join(t.text or "" for t in el.iter(qn("w:t"))) for el in items]
+    bond = "result_" + hashlib.sha256(b"bond").hexdigest()[:20] + "_box"
+    marks = doc.element.body.iter(qn("w:bookmarkStart"))
+    assert sum(mark.get(qn("w:name")) == bond for mark in marks) == expected
+    if heading == "投标保证金退还申请":
+        assert sum("此处粘贴投标保证金退还申请" in text for text in labels) == 1
+    else:
+        count = sum("此处粘贴" in text and "投标保证金" in text for text in labels)
+        assert count == expected
+    assert (source._p.xml, stop._p.xml) == original

@@ -7,7 +7,6 @@ import logging
 import time
 from datetime import UTC, date, datetime
 from pathlib import Path
-from uuid import uuid4
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -275,7 +274,7 @@ async def _word_library_inputs(
     brief: BidBrief,
 ) -> tuple[list[dict], dict[str, Path]]:
     """生成时核对 Word 来源快照。资料库尚未创建可以继续，权限和读取错误必须上抛。"""
-    from api.services.cablepkg.word_materials import bind
+    from api.services.tender_shared.word_materials import bind
     from api.services.tenders import library_kb as library
     from api.services.tenders.schema import WordMaterialBinding
 
@@ -481,7 +480,7 @@ def _generated_volume_status(plan: GenerationPlan, generated: dict, peer_ready: 
 
 def _remove_resolved_warnings(warnings: list[str], outcomes: list[dict]) -> list[str]:
     """仅核销已复制或填好的 Word 章节，绑定失败的缺件提示仍需保留。"""
-    from api.services.cablepkg.word_materials import section_key
+    from api.services.tender_shared.word_materials import section_key
 
     placed = {
         section_key(row["targetTitle"]) for row in outcomes if row["status"] in {"copied", "filled"}
@@ -636,88 +635,6 @@ def _unlink_output(name: str | None) -> None:
         from api.services.tenders.preview_pdf import unlink_preview_pdf
 
         unlink_preview_pdf(str(name))
-
-
-async def create_record_from_generate(
-    db: AsyncSession,
-    brief: BidBrief,
-    *,
-    user_id: int,
-    username: str,
-) -> dict[str, object]:
-    from api.services.tenders.technical_sources import source_file_limit
-    from common.config import get_settings
-
-    try:
-        source_file_limit(get_settings(), strict=True)
-        return await _create_record_from_generate(db, brief, user_id=user_id, username=username)
-    except (AttributeError, TypeError) as exc:
-        import logging
-
-        logging.getLogger(__name__).exception("生成入口遇到配置或代码不兼容")
-        raise AppError(ErrorCode.INTERNAL, "服务端配置未生效，请重启后端", status_code=503) from exc
-
-
-async def _create_record_from_generate(
-    db: AsyncSession,
-    brief: BidBrief,
-    *,
-    user_id: int,
-    username: str,
-) -> dict[str, object]:
-    """生成 Word。未到下载定稿前记为草稿，不出现在生成记录里。"""
-    extra = {'material_owner_id': user_id} if brief.bidTableImportId or any(c.enabled for c in brief.materialSelections.values()) else {}
-    if brief.bidderCompanyId:
-        extra["company_user"] = await db.get(User, user_id)
-    generated, attachment_match = await _generate_for_record(db, brief, **extra)
-    # 没走到下载定稿前只留草稿，列表里看不到；换一份时清掉本人旧草稿
-    await _drop_user_drafts(db, user_id)
-    row = TenderRecord(
-        public_id=uuid4().hex[:16],
-        user_id=user_id,
-        username=(username or "").strip()[:64],
-        status=STATUS_DRAFT,
-        current_step="",
-        project_type=infer_project_type((brief.projectName or "").strip()),
-        deadline=deadline_from_brief(brief),
-        docx_file=str(generated.get("docxFile") or ""),
-        download_name=str(generated.get("downloadName") or ""),
-    )
-    _apply_generated_files(row, brief, generated)
-    db.add(row)
-    await db.commit()
-    await db.refresh(row)
-    from api.services.tenders.bid_archive import schedule_archive
-
-    schedule_archive(int(row.id))
-    out = _record_to_dict(row)
-    out["warnings"] = generated.get("warnings") or []
-    out["defaultsUsed"] = generated.get("defaultsUsed")
-    out["imageQuality"] = generated.get("imageQuality") or {}
-    out["wordMaterialOutcomes"] = generated.get("wordMaterialOutcomes") or []
-    out["libraryBindings"] = [b.model_dump() for b in brief.libraryBindings]
-    out["libraryBindingReview"] = brief.libraryBindingReview
-    out["attachmentMatch"] = attachment_match
-    return out
-
-
-async def _drop_user_drafts(db: AsyncSession, user_id: int) -> None:
-    rows = (
-        await db.execute(
-            select(TenderRecord).where(
-                TenderRecord.user_id == int(user_id),
-                TenderRecord.status == STATUS_DRAFT,
-            )
-        )
-    ).scalars().all()
-    from api.services.tenders.bid_archive import forget_record
-
-    for row in rows:
-        _purge_record_files(row)
-        await forget_record(db, int(row.id))
-        await db.delete(row)
-    if rows:
-        await db.flush()
 
 
 async def publish_record(

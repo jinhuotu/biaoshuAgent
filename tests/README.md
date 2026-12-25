@@ -7,11 +7,11 @@ python -m pytest --collect-only -q
 python -m pytest -q
 python -m pytest tests/quotes -q
 python -m pytest tests/tenders/technical tests/tenders/toc -q
-python -m pytest apps/api/services/cablepkg -q
+python -m pytest tests/bidgen/test_bidgen_fusion.py tests/bidgen/test_bidgen_history.py -q
 python scripts/protected_baseline.py --check
 ```
 
-默认收集范围由 [pyproject.toml](../pyproject.toml) 配置。只指定 tests/ 会跳过两个服务包内的回归。
+默认收集范围由 [pyproject.toml](../pyproject.toml) 配置，包含 `tests/` 和压缩包标书包内回归。只指定 `tests/` 会漏掉压缩包服务包内的回归。标准版抽离与生成的日常验收不依赖电缆基准数据。
 
 | 目录 | 测试内容 |
 |---|---|
@@ -25,7 +25,8 @@ python scripts/protected_baseline.py --check
 | [documents](documents/) | 文档转换 |
 | [core](core/) | 接口基础、审批、菜单、工作流、日志及数据库兼容 |
 | [tender_package](../apps/api/services/tender_package/) | 包内回归，保持原位 |
-| [cablepkg](../apps/api/services/cablepkg/) | 含包根目录下的结构化导入与 tests 子目录 |
+
+电缆专项及其自测已移除。默认收集仍包含[共享工具兼容测试](tenders/test_shared_tools.py)和[接口下线测试](core/test_cable_retirement.py)，保留原表、分页、资料、图片质量和评分来源等标准版回归。
 
 ## 通用标书
 
@@ -42,5 +43,5 @@ python scripts/protected_baseline.py --check
 
 - 测试以 test_ 开头，文件名在各目录间保持唯一。历史记录中的旧路径可以按原文件名查找，或运行 `python -m pytest -k test_tender_assemble -q`。
 - 公共样本放在 [fixtures](fixtures/)，标书专用样本放在 [tenders/fixtures](tenders/fixtures/)。样本应有独立依据。测试运行产生的文件优先使用 tmp_path，避免写入仓库或样本目录。
-- 一些验收用例依赖本地原件、RAR 工具或只读的 storage/cable-seed。可用 `-rs` 查看跳过原因。缺少基准数据时应恢复原始数据，不应自行生成期望值。
+- 一些验收用例依赖本地原件或 RAR 工具。可用 `-rs` 查看跳过原因。测试期望值必须有独立依据。
 - 手动初始化、迁移和发布见[脚本说明](../scripts/README.md)。运行时请使用新路径，旧版布局工作流仍保留兼容入口。

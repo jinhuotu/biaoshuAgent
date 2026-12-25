@@ -1,1 +1,1 @@
-"""Independent cable parameter semantics and data contracts."""
+"""Legacy import paths for the six shared tender tools."""

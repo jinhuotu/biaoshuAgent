@@ -99,7 +99,7 @@ def normalize_rows(raw, source: str, offset: int = 0):
                 score = None
         except (TypeError, ValueError):
             score = None
-        from api.services.cablepkg.scoring_source import classify_rule
+        from api.services.tender_shared.scoring_source import classify_rule
         rows.append({
             'id': hashlib.sha256(f'{pos}:{quote}'.encode()).hexdigest()[:16],
             'title': str(item.get('title') or '评分项'),
@@ -152,7 +152,7 @@ def _apply_scope(row, raw, unit, scope):
 
 
 async def extract_scoring(db, source: str, *, scope=None):
-    from api.services.cablepkg.scoring_source import source_units, batches, literal_coverage
+    from api.services.tender_shared.scoring_source import batches, literal_coverage, source_units
     total_started = perf_counter()
     report = {'version': VERSION, 'complete': False, 'extractionComplete': False,
               'reviewComplete': False, 'phase': 'extracting', 'rows': [], 'warnings': [],

@@ -88,13 +88,13 @@ class VolumeDocument:
 
     def fill_word_materials(self, bindings: list[dict] | None, sources: dict | None) -> list[dict]:
         """只填本卷适用的资料。清理占位框时仍需完整绑定表，以免移除其他卷的缺件提示。"""
-        from api.services.cablepkg.word_materials import prune_placeholder_boxes
+        from api.services.tender_shared.word_materials import prune_placeholder_boxes
 
         doc = Document(self.path)
         self._normalize_fields(doc)
         outcomes = []
         if bindings:
-            from api.services.cablepkg.word_materials import apply
+            from api.services.tender_shared.word_materials import apply
             from api.services.tenders.native_format import _import_form_xml
 
             selected = [
@@ -124,8 +124,8 @@ class VolumeDocument:
 
     def fill_forms_and_invitation(self) -> list[dict]:
         """外部写入器各自保存文件。必须重读最后的版本，才能按导入回执清理占位。"""
-        from api.services.cablepkg.form_pagination import normalize_duplicate_page_breaks
-        from api.services.cablepkg.form_reconcile import reconcile_form_placeholders
+        from api.services.tender_shared.form_pagination import normalize_duplicate_page_breaks
+        from api.services.tender_shared.form_reconcile import reconcile_form_placeholders
         from api.services.tenders.directory_guard import directory_blocks
         from api.services.tenders.invitation_attachment import insert_required_invitation
 

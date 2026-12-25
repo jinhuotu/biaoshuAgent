@@ -100,3 +100,34 @@ def test_missing_rar_decoder_blocks_with_install_hint(tmp_path, monkeypatch):
     source.write_bytes(build_rar({"a.txt": b"A"}))
     with pytest.raises(ArchiveError, match="缺少 RAR 解压组件.*7-Zip"):
         unpack_archive(source, tmp_path / "workspace")
+
+
+@needs_rar_tool
+def test_rar_zip_rar_preserves_each_level_and_source(tmp_path):
+    inner = build_rar({"清单/评分.txt": b"score"})
+    middle = build_zip({"分包/附件.rar": inner, "说明.txt": b"middle"})
+    original = build_rar({"邀请书.txt": b"outer", "技术.zip": middle})
+    source = tmp_path / "采购.rar"
+    source.write_bytes(original)
+    workspace = tmp_path / "workspace"
+
+    entries = flatten_entries(unpack_archive(source, workspace))
+    expected = {
+        "邀请书.txt": ([], b"outer"),
+        "技术.zip": ([], middle),
+        "技术.zip/说明.txt": (["技术.zip"], b"middle"),
+        "技术.zip/分包/附件.rar": (["技术.zip"], inner),
+        "技术.zip/分包/附件.rar/清单/评分.txt": (["技术.zip", "分包/附件.rar"], b"score"),
+    }
+    assert source.read_bytes() == original
+    assert len(entries) == len(expected)
+    assert {entry.logical_path for entry in entries} == set(expected)
+    for entry in entries:
+        chain, content = expected[entry.logical_path]
+        assert entry.chain == chain
+        assert entry.depth == len(chain)
+        assert entry.size == len(content)
+        assert (workspace / entry.storage_path).read_bytes() == content
+    assert {p for p in workspace.rglob("*") if p.is_file()} == {
+        workspace / entry.storage_path for entry in entries
+    }

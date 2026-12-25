@@ -1,5 +1,10 @@
 import pytest
-from api.services.cablepkg.scoring_source import source_units,batches,classify_rule,literal_coverage
+from api.services.tender_shared.scoring_source import (
+    batches,
+    classify_rule,
+    literal_coverage,
+    source_units,
+)
 
 
 def test_arbitrary_chapter_and_appendix_table_rows_preserve_source_and_context():

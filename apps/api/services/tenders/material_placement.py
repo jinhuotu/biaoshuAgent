@@ -127,6 +127,17 @@ def _write_plans(doc, plans, media, notes, resolve_anchor, insert_material):
         files = material_files(slot, media)
         if token + "_box" in existing:
             if not files:
+                # 模板清理可能移除原来的补充章节标题。将原占位移回新建的归属章。
+                if plan["fallback"]:
+                    mark = next(m for m in doc.element.body.iter(qn("w:bookmarkStart"))
+                                if m.get(qn("w:name")) == token + "_box")
+                    host = mark.getparent()
+                    head = plan["head"]
+                    if (host in positions and head in positions
+                            and positions[host] < positions[head]
+                            and host.find("w:pPr/w:pBdr", host.nsmap) is not None
+                            and next(host.iter(qn("w:drawing")), None) is None):
+                        head.addnext(host)
                 handled.add(key)
                 continue
             for mark in list(doc.element.body.iter(qn("w:bookmarkStart"))):
@@ -179,6 +190,7 @@ def place_materials(
     *,
     insert_material,
     auth_enabled=None,
+    outcomes=None,
     read_sections=sections,
     resolve_anchor=resolve_material_anchor,
 ):
@@ -195,6 +207,13 @@ def place_materials(
     handled = _write_plans(doc, plans, media, notes, resolve_anchor, insert_material)
     rendered = perf_counter()
     report = material_output_coverage(doc, plans)
+    if outcomes is not None:
+        for row in report["rows"]:
+            if row["count"] == row["occurrences"] == 1:
+                outcomes[row["key"]] = "pasted" if row["img"] else "placeholder"
+        for old, new in aliases.items():
+            if new in outcomes:
+                outcomes[old] = outcomes[new]
     for row in report["rows"]:
         if row["count"] != 1 or row["occurrences"] != 1:
             notes.append(

@@ -154,9 +154,10 @@ def this_bid_keys(
         # Recognition owns obligations. Catalog availability and legacy word
         # matches must never manufacture another required item after review.
         include=normalize_slot_keys([*required,*(include_keys or [])])
-        for item in catalog or DEFAULT_SLOTS:
-            if item.key in {'license','bank_permit','iso'} and item.key not in include:
-                include.append(item.key)
+        if material_demands:
+            for item in catalog or DEFAULT_SLOTS:
+                if item.key in {'license','bank_permit','iso'} and item.key not in include:
+                    include.append(item.key)
         return canonical_keys(required, include)
     source_text = _with_format_paste(invitation_id, source_text)
     extras = extra or []
@@ -832,12 +833,30 @@ def _slot_anchor(anchor):
     return anchor
 
 
-def _drop_after(doc: Document, anchor_el, slot: PlaceholderItem, files: list[Path], *, wording: str = "", complete: bool = False, at_marker: bool = False) -> bool:
+def _drop_after(
+    doc: Document,
+    anchor_el,
+    slot: PlaceholderItem,
+    files: list[Path],
+    *,
+    wording: str = "",
+    complete: bool = False,
+    at_marker: bool = False,
+    planned_identity: bool = False,
+    standalone: bool = False,
+) -> bool:
     """The single block writer: never insert inside a paragraph or a table cell."""
     from api.services.tenders.directory_guard import assert_insertable
     from api.services.tenders.match import material_content_check
     files = [path for path in files if not material_content_check(slot, path)['reason']]
-    if files and slot.key in _ANCHOR_WORDS:
+    # 独立写入已指定局部位置，不能跳到另一章。文末仍须找到明确的资料锚点。
+    standalone = standalone or (not complete and not at_marker)
+    boundary = _body_block(anchor_el).getnext()
+    local = (
+        standalone and boundary is not None and boundary.tag != qn("w:sectPr")
+        and re.search(r"资料|附件|粘贴|扫描件", _para_text(_body_block(anchor_el)))
+    )
+    if files and slot.key in _ANCHOR_WORDS and not planned_identity and not local:
         anchor = find_material_anchor(doc, slot.key)
         if anchor is None:
             logger.warning('资料「%s」未找到落位锚点，已保留占位框，请人工粘贴', slot.key)
@@ -854,7 +873,7 @@ def _drop_after(doc: Document, anchor_el, slot: PlaceholderItem, files: list[Pat
     import hashlib
     from api.services.tenders.material_layout import constrain_blocks
     anchor_el = _body_block(anchor_el)
-    if not at_marker:
+    if not at_marker and not _is_slot_box(anchor_el):
         anchor_el = _slot_anchor(anchor_el)
     else:
         # A planned block endpoint still needs to remain before its chapter's
@@ -892,8 +911,16 @@ def _drop_after(doc: Document, anchor_el, slot: PlaceholderItem, files: list[Pat
         identity = slot.key in {'id_legal','id_agent'} or '身份证' in (slot.title or '')
         placed = bool(files and _insert_slot_media(doc,files if complete else files[:2],
             max_pages=2**31-1 if complete else _SLOT_PDF_MAX_PAGES,compact_pair=identity))
+        if placed and standalone and identity:
+            gap = doc.paragraphs[-1]
+            if _is_slot_gap(gap._p):
+                gap.paragraph_format.keep_with_next = True
         if not placed:
             _draw_box(doc,slot)
+            if standalone:
+                box = doc.paragraphs[-1]
+                box.paragraph_format.space_before = box.paragraph_format.space_after = Pt(0)
+                _space_slot_block(doc, box._p)
         _move_after(doc,anchor_el,anchor_el)
         added=[node for node in list(body)[list(body).index(anchor_el)+1:] if node.tag != qn('w:sectPr')]
         for node in added:
@@ -932,7 +959,7 @@ def _drop_after(doc: Document, anchor_el, slot: PlaceholderItem, files: list[Pat
                 body.insert(len(body) - (1 if body.find(qn('w:sectPr')) is not None else 0), blank)
                 tail.remove(blank)
             first_picture = next((node for node in added if list(node.iter(qn('w:drawing')))), None)
-            own_page = first_picture is not None and first_picture.find('w:pPr/w:pageBreakBefore', first_picture.nsmap) is not None
+            own_page = first_picture is not None and _page_break_before(first_picture)
             if not own_page:
                 _break_before_slot(doc, sum(_slot_height_cm(doc, node) for node in added))
             for node in added:
@@ -944,6 +971,8 @@ def _drop_after(doc: Document, anchor_el, slot: PlaceholderItem, files: list[Pat
         for node in tail:
             if sect is not None:sect.addprevious(node)
             else:body.append(node)
+    if standalone:
+        _merge_slot_gaps(doc)
     return placed
 
 
@@ -1008,9 +1037,14 @@ def _slot_flow_cm(doc, nodes, previous=None, following=None):
     return height + max(after, before)
 
 
+def _page_break_before(node):
+    flag = node.find('w:pPr/w:pageBreakBefore', node.nsmap)
+    return flag is not None and flag.get(qn('w:val'), '1') not in {'0', 'false', 'off'}
+
+
 def _reuse_slot_blanks(doc, blanks, material, *, previous=None, following=None):
     """Replace blank paragraphs, retaining their total estimated flow height."""
-    if any(node.find('w:pPr/w:pageBreakBefore', node.nsmap) is not None for node in material):
+    if any(_page_break_before(node) for node in material):
         return False
     if not material or len(material) > len(blanks) or any(node.tag != qn('w:p') for node in material):
         return False
@@ -1669,7 +1703,8 @@ def insert_material(doc, anchor, slot, files, *, wording=""):
     before = set(doc.element.body)
     try:
         result = _drop_after(
-            doc, anchor, slot, files, complete=True, at_marker=True, wording=wording
+            doc, anchor, slot, files, complete=True, at_marker=True, wording=wording,
+            planned_identity=slot.key in {"id_legal", "id_agent"},
         )
         if original_text and anchor.xml != original_xml:
             raise ValueError("Source block changed during material insertion: " + slot.key)
@@ -1733,9 +1768,11 @@ def draw_placeholder_box(doc: Document, slot: PlaceholderItem | None = None, *, 
     else:
         from api.services.tenders.format_index import toc_block_ids
         anchor,_ = _locate_note(doc,slot,set(),toc_block_ids(doc))
+    if anchor is None and not any(el.tag != qn("w:sectPr") for el in doc.element.body):
+        anchor = doc.add_paragraph()._p
     if anchor is None:
         raise ValueError('No owned chapter boundary for material '+slot.title)
-    _drop_after(doc,anchor,slot,[],complete=True,at_marker=True)
+    _drop_after(doc,anchor,slot,[],complete=True,at_marker=True,standalone=True)
 
 
 def fill_perf_placeholders(table: Table) -> None:
@@ -1796,6 +1833,16 @@ def _tbl_cm(tbl) -> float:
 
 def _used_on_page_cm(doc: Document) -> float:
     used = 0.0
+    defaults = doc.styles.element.find(qn("w:docDefaults"))
+    line_cm, after_cm = 0.48, 0.22
+    if defaults is not None:
+        spacing = defaults.find("w:pPrDefault/w:pPr/w:spacing", defaults.nsmap)
+        size = defaults.find("w:rPrDefault/w:rPr/w:sz", defaults.nsmap)
+        if spacing is not None:
+            after_cm = int(spacing.get(qn("w:after"), "0")) / _TWIPS_PER_CM
+            if size is not None and spacing.get(qn("w:lineRule"), "auto") == "auto":
+                scale = int(spacing.get(qn("w:line"), "240")) / 240
+                line_cm = Pt(int(size.get(qn("w:val"))) / 2).cm * scale
     for child in doc.element.body:
         if child.tag == qn("w:sectPr"):
             continue
@@ -1813,10 +1860,8 @@ def _used_on_page_cm(doc: Document) -> float:
         p_pr = child.find(qn("w:pPr"))
         if p_pr is not None and p_pr.find(qn("w:sectPr")) is not None:
             used = 0.35
-        if p_pr is not None:
-            page_before=p_pr.find(qn('w:pageBreakBefore'))
-            if page_before is not None and page_before.get(qn('w:val'),'1') not in {'0','false','off'}:
-                used=0.0
+        if _page_break_before(child):
+            used = 0.0
         if next(child.iter(qn('w:lastRenderedPageBreak')),None) is not None:
             used=0.0
         drawn = _drawing_cm(child)
@@ -1835,6 +1880,13 @@ def _used_on_page_cm(doc: Document) -> float:
             used += 0.22
             continue
         lines = max(1, (len(text) + 29) // 30)
+        if p_pr is None:
+            used += line_cm * lines
+            # 末段之后的间距不计入正文，避免页尾段距单独溢出到下一页。
+            following = child.getnext()
+            if following is not None and following.tag != qn("w:sectPr"):
+                used += after_cm
+            continue
         used += 0.48 * lines + 0.22
     return used
 
@@ -2288,7 +2340,7 @@ def _insert_image(doc: Document, path: Path, *, width_cm: float = 15.5, sharp: b
     try:
         from PIL import Image
 
-        from api.services.cablepkg.image_quality import image_png
+        from api.services.tender_shared.image_quality import image_png
 
         with Image.open(path) as raw:
             image = _apply_exif(raw).convert("RGB")
@@ -2334,7 +2386,7 @@ def _scan_height_cm(doc: Document) -> float:
 
 
 def _render_pdf_page_bytes(page, *, sharp: bool) -> io.BytesIO:
-    from api.services.cablepkg.image_quality import pdf_page_png
+    from api.services.tender_shared.image_quality import pdf_page_png
 
     return pdf_page_png(page)
 

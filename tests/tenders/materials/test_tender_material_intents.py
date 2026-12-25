@@ -167,7 +167,9 @@ def test_no_matching_section_falls_back_after_body_not_under_toc():
     doc=Document();doc.add_paragraph('一、资格材料',style='Heading 1');doc.add_paragraph('原正文末段。')
     enforce_material_outcomes(doc,b,volume='full')
     text='\n'.join(p.text for p in doc.paragraphs)
-    assert text.index('原正文末段')<text.index('其他资料（资料需求补充）')<text.index('未知附件')
+    fallback = text.index('其他资料（待核对归属）')
+    assert text.index('原正文末段') < fallback < text.index('此处粘贴未知附件')
+    assert b.materialDemands[0].outcomes['full']=='placeholder'
 
 
 def test_same_file_across_unknown_keys_is_pasted_once(tmp_path):
@@ -246,7 +248,9 @@ def test_subsection_without_builtin_heading_style_still_owns_its_placeholder():
         p._p.get_or_add_pPr().append(num)
         doc.add_paragraph(label+'正文。')
     enforce_material_outcomes(doc,b,volume='full')
-    paragraphs=doc.paragraphs;box=next(i for i,p in enumerate(paragraphs) if '【待补充】' in p.text)
+    paragraphs = doc.paragraphs
+    box = next(i for i,p in enumerate(paragraphs) if '此处粘贴异名附件' in p.text)
+    assert paragraphs[box]._p.find('w:pPr/w:pBdr',paragraphs[box]._p.nsmap) is not None
     assert next(i for i,p in enumerate(paragraphs) if p.text=='特殊子项')<box<next(i for i,p in enumerate(paragraphs) if p.text=='下一个子项')
 
 
@@ -263,8 +267,11 @@ async def test_full_material_source_survives_old_qa_cache_limit(tmp_path,monkeyp
     from api.services.tenders import assets
     monkeypatch.setattr(assets,'tender_invitations_dir',lambda:tmp_path)
     text='一、资格材料\n'+('\n普通说明'+('检查说明。'*220))*80+'\n响应包不可缺少《全文末尾佐件》。'
-    ident=assets.save_invitation_text(text,stem='abcdef123456')
-    assert len(assets.load_invitation_text(ident))<len(text)
+    ident = assets.save_invitation_text(text, stem='abcdef123456')
+    assert assets.load_invitation_text(ident) == text
+    # 重建旧版八万字质检缓存，当前保存入口已经不再截断全文。
+    (tmp_path / f'{ident}.txt').write_text(text[:80_000], encoding='utf-8')
+    assert len(assets.load_invitation_text(ident)) < len(text)
     b=brief();b.invitationId=ident;client=SemanticClient()
     await recognize_material_demands(b,text=text,client=client,persist_source=True)
     assert any(d.title=='全文末尾佐件' for d in b.materialDemands)
@@ -284,6 +291,13 @@ def test_deep_copy_and_template_renderers_return_verified_coverage(tmp_path,monk
     out=generate_bid(b,catalog_slots=slots,catalog_media={},catalog_facts=[])
     assert out['materialCoverage']['full'][0]['status']=='placeholder'
     assert b.materialDemands[0].outcomes['full']=='placeholder'
+    if mode=='chapter5':
+        saved=Document(next(tmp_path.glob('*.docx')))
+        # 交付清理会移除“待核对归属”提示，实际占位框必须保留且唯一。
+        box,=[p for p in saved.paragraphs if '此处粘贴异名材料' in p.text]
+        assert box._p.find('w:pPr/w:pBdr',box._p.nsmap) is not None
+        marks = box._p.iter(qn('w:bookmarkStart'))
+        assert any(mark.get(qn('w:name'),'').endswith('_box') for mark in marks)
     if mode=='requirements':
         b.generateBoth=True
         pair=generate_pair(b,catalog_slots=slots,catalog_media={},catalog_facts=[])

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from docx import Document
 
-from api.services.cablepkg import form_reconcile, word_materials
+from api.services.tender_shared import form_reconcile, word_materials
 from api.services.tenders import (
     assemble,
     assets,

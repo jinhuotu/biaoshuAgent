@@ -18,7 +18,6 @@ from api.services.bidgen.document_model import (
     underline,
     value_cell,
 )
-from api.services.bidgen.profile import CERT_CATEGORIES
 from api.services.bidgen.summary import condense_text, strip_numbering
 
 REQUIREMENT_BRIEF_LIMIT = 90
@@ -629,7 +628,3 @@ def build_authorization(ctx: ComposeContext, section: Section) -> None:
     )
     _child(section, "legal_id", "法定代表人身份证扫描件", *certificate_blocks(ctx, ("legal_id",), "法定代表人身份证正、反面扫描件"))
     _child(section, "agent_id", "被授权人身份证扫描件", *certificate_blocks(ctx, ("agent_id",), "被授权人身份证正、反面扫描件"))
-
-
-def certificate_category_label(category: str) -> str:
-    return CERT_CATEGORIES.get(category, CERT_CATEGORIES["other"])[0]

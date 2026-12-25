@@ -19,6 +19,7 @@ from common.config import get_settings
 from common.errors import AppError
 from db.base import Base
 from db.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeIngestTask
+from db.models.tender import TenderRecord
 from db.models.user import User
 from db.session import get_db
 
@@ -381,17 +382,34 @@ async def test_classic_preflight_parse_and_generation_use_the_bound_company(
 
     monkeypatch.setattr(records, "_prepare_and_generate", render_fixture)
     monkeypatch.setattr(bid_archive, "schedule_archive", Mock())
-    assert (
-        await client.post("/tenders/generate", json=foreign, headers=user(2))
-    ).status_code == 404
-    output = await client.post("/tenders/generate", json=tender, headers=user(2))
-    assert output.is_success, output.text
-    record_id = output.json()["data"]["id"]
+    for payload in (tender, foreign):
+        output = await client.post("/tenders/generate", json=payload, headers=user(2))
+        assert output.status_code == 410
+        assert "AI标书生成" in output.json()["msg"]
+    assert captured == []
+    async with sessions() as db:
+        assert await db.scalar(select(TenderRecord.id)) is None
+        with pytest.raises(AppError) as exc:
+            await records._generate_for_record(
+                db, BidBrief.model_validate(foreign), company_user=await db.get(User, 2)
+            )
+        assert exc.value.status_code == 404
+
+    record_id = "historical"
+    async with sessions() as db:
+        db.add(TenderRecord(
+            public_id=record_id, user_id=2, status="processing", docx_file="historical.docx",
+            brief_json={
+                **tender, "bidderName": ALPHA["name"], "bidderCreditCode": ALPHA["creditCode"],
+            },
+        ))
+        await db.commit()
     detail = (await client.get(f"/tenders/records/{record_id}", headers=user(2))).json()["data"]
     assert detail["brief"]["bidderCompanyId"] == alpha["id"]
     assert detail["brief"]["bidderName"] == ALPHA["name"]
     regenerate = f"/tenders/records/{record_id}/regenerate"
     assert (await client.post(regenerate, headers=user(2))).is_success
+    assert (await client.post(regenerate, json=detail["brief"], headers=user(2))).is_success
     assert (await client.post(regenerate, json=foreign, headers=user(2))).status_code == 422
     assert (
         await client.post(regenerate, json={**tender, "bidderCompanyId": ""}, headers=user(2))

@@ -376,7 +376,7 @@ def fill_document(path: Path, token: str, invitation_id: str, volume: str, *, ou
         if populated:
             warnings.append(f'{LABELS[kind]}：格式表已有数据，未覆盖，请人工核对')
             continue
-        from api.services.cablepkg.form_pagination import prepare_chapter, paginate_group
+        from api.services.tender_shared.form_pagination import paginate_group, prepare_chapter
         chapter = prepare_chapter(doc, original, kind, excluded=protected_directory)
         cursor = original
         written = []
@@ -439,7 +439,7 @@ def fill_document(path: Path, token: str, invitation_id: str, volume: str, *, ou
                            group_index=group_index, chapter=chapter)
             written.append(clone)
         original.getparent().remove(original)
-        from api.services.cablepkg.form_reconcile import table_digest
+        from api.services.tender_shared.form_reconcile import table_digest
         outcome.update(status='filled', tableDigests=[table_digest(node) for node in written])
     if data['testData']:
         warnings.append('本次填报来源为测试数据，仅用于测试，不构成可投标证据')

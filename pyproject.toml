@@ -89,11 +89,9 @@ packages = ["common", "db", "api"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-# cablepkg 同时包含包根目录和 tests 子目录中的回归用例。
 testpaths = [
     "tests",
     "apps/api/services/tender_package",
-    "apps/api/services/cablepkg",
 ]
 pythonpath = [".", "apps", "packages", "tests"]
 

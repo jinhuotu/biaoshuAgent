@@ -6,17 +6,18 @@
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Literal
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from api.deps import CurrentUser, DbSession, user_is_admin
-from api.services.bidgen import fusion_drafts, task_bridge, task_snapshot
+from api.services.bidgen import fusion_drafts, task_bridge, task_snapshot, viewer
 from api.services.bidgen.archive import ArchiveError
 from api.services.bidgen.corpus import CORPUS_SUFFIXES
-from api.services.bidgen.fusion import FusionInput, digest
+from api.services.bidgen.fusion import FusionInput, corpus_suggestions, digest
 from api.services.bidgen.fusion import prepare as prepare_fusion
 from api.services.bidgen.fusion_proofs import store_drawing
 from api.services.bidgen.library import match_profile_from_library
@@ -31,7 +32,7 @@ from api.services.bidgen.service import (
 from api.services.knowledge.access import require_tender_lib_read
 from api.services.menus import can_access_menu
 from common.config import get_settings
-from common.errors import AppError
+from common.errors import AppError, ErrorCode
 from common.response import ok
 
 router = APIRouter(prefix="/bid-gen", tags=["bid-gen"])
@@ -110,9 +111,13 @@ async def list_tasks(user: CurrentUser, db: DbSession, fusion: bool = False):
 
 
 @router.post("/tasks")
-async def create_task(user: CurrentUser, file: UploadFile = File(...), fusion: bool = False):
+async def create_task(user: CurrentUser, file: UploadFile, fusion: bool = True):
     """上传招标文件压缩包（支持压缩包套压缩包）并立即解析。"""
     service = _service(user)
+    if not fusion:
+        raise AppError(
+            ErrorCode.VALIDATION, "旧版已停止新建，请从 AI标书生成上传招标文件", status_code=422,
+        )
     file_name = file.filename or "招标文件.zip"
     suffix = Path(file_name).suffix.lower()
     if suffix not in ALLOWED_UPLOAD_SUFFIXES:
@@ -265,6 +270,10 @@ async def _fusion_task(task_id, body, user, db, *, generate, preview=False):
         manifest, batch, brief = await _guarded(prepare_fusion, service, state, body, stage, user.id)
         previous = task_bridge.source_of(row).get("snapshot", "") if row is not None else ""
         manifest["token"] = digest((previous + manifest["token"]).encode())
+        if not generate or preview:
+            suggestions = await _guarded(corpus_suggestions, service, batch, brief)
+            if suggestions:
+                manifest["corpusSuggestions"] = suggestions
         if not generate:
             return ok(manifest)
         if preview:
@@ -317,6 +326,72 @@ async def fusion_draft_file(task_id: str, version: str, name: str, user: Current
     path = await _guarded(fusion_drafts.read_file, folder, version, name)
     return FileResponse(path, filename=name, media_type=_MEDIA_TYPES[".docx"],
                         headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/tasks/{task_id}/fusion/drafts/{version}/files/{name}/preview.pdf")
+async def fusion_draft_preview(
+    task_id: str, version: str, name: str, user: CurrentUser, db: DbSession,
+):
+    folder = await _fusion_folder(task_id, user, db)
+    path = await _guarded(fusion_drafts.preview_pdf, folder, version, name)
+    return FileResponse(
+        path, filename=Path(name).with_suffix(".pdf").name, media_type=_MEDIA_TYPES[".pdf"],
+        content_disposition_type="inline", headers={"Cache-Control": "private, no-store"},
+    )
+
+
+_PRIVATE = {"Cache-Control": "private, no-store"}
+
+
+async def _preview_page(path, page, size):
+    data = await _guarded(viewer.extract, path, page, size)
+    media = "image/png" if size == "thumb" else "application/pdf"
+    return Response(data, media_type=media, headers=_PRIVATE)
+
+
+@router.get("/tasks/{task_id}/fusion/drafts/{version}/files/{name}/preview/index")
+async def draft_index(
+    task_id: str, version: str, name: str, user: CurrentUser, db: DbSession, response: Response,
+):
+    folder = await _fusion_folder(task_id, user, db)
+    response.headers.update(_PRIVATE)
+    return ok(await _guarded(fusion_drafts.preview_index, folder, version, name))
+
+
+@router.get("/tasks/{task_id}/fusion/drafts/{version}/files/{name}/preview/pages/{page}")
+async def draft_page(
+    task_id: str, version: str, name: str, user: CurrentUser, db: DbSession,
+    page: int, size: Literal["thumb", "page"] = "page",
+):
+    folder = await _fusion_folder(task_id, user, db)
+    path = await _guarded(fusion_drafts.preview_pdf, folder, version, name)
+    return await _preview_page(path, page, size)
+
+
+@router.get("/records/{record_id}/files/{file_name}/preview/index")
+async def record_index(
+    record_id: str, file_name: str, user: CurrentUser, db: DbSession, generatedAt: str,
+    response: Response, contentDigest: str = "",
+):
+    row = await _review_record(db, user, record_id)
+    response.headers.update(_PRIVATE)
+    return ok(await _guarded(
+        task_snapshot.preview_index, task_bridge.source_of(row), file_name,
+        generatedAt, contentDigest,
+    ))
+
+
+@router.get("/records/{record_id}/files/{file_name}/preview/pages/{page}")
+async def record_page(
+    record_id: str, file_name: str, user: CurrentUser, db: DbSession, generatedAt: str,
+    page: int, contentDigest: str = "", size: Literal["thumb", "page"] = "page",
+):
+    row = await _review_record(db, user, record_id)
+    path = await _guarded(
+        task_snapshot.version_file, task_bridge.source_of(row), file_name,
+        generatedAt, contentDigest, True,
+    )
+    return await _preview_page(path, page, size)
 
 
 @router.post("/tasks/{task_id}/fusion/drawings/{kind}")
@@ -376,10 +451,35 @@ async def record_review(record_id: str, user: CurrentUser, db: DbSession):
 
 
 @router.get("/records/{record_id}/files/{file_name}")
-async def record_review_file(record_id: str, file_name: str, user: CurrentUser, db: DbSession):
+async def record_review_file(
+    record_id: str, file_name: str, user: CurrentUser, db: DbSession,
+    generatedAt: str | None = None, contentDigest: str | None = None,
+):
     row = await _review_record(db, user, record_id)
-    path = await _guarded(task_bridge.snapshot_file, row, file_name)
+    if generatedAt is None and contentDigest is None:
+        path = await _guarded(task_bridge.snapshot_file, row, file_name)
+    else:
+        path = await _guarded(
+            task_snapshot.version_file, task_bridge.source_of(row), file_name,
+            generatedAt, contentDigest or "", False,
+        )
     return FileResponse(path, filename=file_name, media_type=_MEDIA_TYPES.get(path.suffix.lower()))
+
+
+@router.get("/records/{record_id}/files/{file_name}/preview.pdf")
+async def record_preview_pdf(
+    record_id: str, file_name: str, user: CurrentUser, db: DbSession,
+    generatedAt: str, contentDigest: str = "",
+):
+    row = await _review_record(db, user, record_id)
+    path = await _guarded(
+        task_snapshot.version_file, task_bridge.source_of(row), file_name,
+        generatedAt, contentDigest, True,
+    )
+    return FileResponse(
+        path, filename=Path(file_name).with_suffix(".pdf").name, media_type=_MEDIA_TYPES[".pdf"],
+        content_disposition_type="inline", headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @router.get("/tasks/{task_id}/files/{file_name}")

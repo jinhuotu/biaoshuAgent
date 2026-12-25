@@ -7,7 +7,7 @@ from PIL import Image
 import pypdfium2 as pdfium
 import pytest
 
-from api.services.cablepkg.image_quality import image_png, inspect_docx, pdf_page_png
+from api.services.tender_shared.image_quality import image_png, inspect_docx, pdf_page_png
 from api.services.tenders import placeholders
 from api.services.tenders.scan_placement import _pictures
 from api.services.tenders.schema import PlaceholderItem
@@ -179,17 +179,22 @@ def test_multipage_report_uses_one_page_before_per_image_without_extra_breaks(tm
 async def test_record_generation_returns_quality_report_to_page(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
-    from api.services.tenders import records, bid_archive
+    from api.services.tenders import records, bid_archive, qa
     from api.services.tenders.schema import BidBrief
+    from db.models.tender import TenderRecord
 
     metrics = {"business": {"images": [{"pixels": [300, 150], "effectiveDpi": [75, 75]}]}}
     generated = {"docxFile": "example.docx", "warnings": ["附件清晰度不足"], "imageQuality": metrics}
     monkeypatch.setattr(records, "_generate_for_record", AsyncMock(return_value=(generated, {})))
-    monkeypatch.setattr(records, "_drop_user_drafts", AsyncMock())
+    row = TenderRecord(id=1, public_id="historical", user_id=1, status="processing",
+                       docx_file="", brief_json=BidBrief().model_dump(mode="json"))
+    monkeypatch.setattr(records, "_get_row", AsyncMock(return_value=row))
+    monkeypatch.setattr(qa, "unlink_qa_report", Mock())
     monkeypatch.setattr(records, "_record_to_dict", lambda row: {})
     monkeypatch.setattr(bid_archive, "schedule_archive", Mock())
-    db = SimpleNamespace(add=Mock(), commit=AsyncMock(),
-                         refresh=AsyncMock(side_effect=lambda row: setattr(row, "id", 1)))
-    result = await records.create_record_from_generate(db, BidBrief(), user_id=1, username="test")
+    db = SimpleNamespace(commit=AsyncMock(), refresh=AsyncMock())
+    result = await records.regenerate_from_record(
+        db, row.public_id, user=SimpleNamespace(id=1), admin=False
+    )
     assert result["imageQuality"] == metrics
     assert result["warnings"] == ["附件清晰度不足"]

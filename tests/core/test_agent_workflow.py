@@ -2,10 +2,34 @@
 
 import json
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
 from scripts.maintenance import agent_workflow as flow
+
+
+def test_standard_collection_keeps_shared_tests_without_retired_paths():
+    root = Path(__file__).resolve().parents[2]
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    paths = {root / path for path in config["tool"]["pytest"]["ini_options"]["testpaths"]}
+    assert {root / "tests", root / "apps/api/services/tender_package"} <= paths
+
+    assert all(path.exists() for path in paths)
+    assert not any("cablepkg" in path.relative_to(root).parts for path in paths)
+    shared = (
+        "test_shared_tools.py",
+        "forms/test_form_pagination.py",
+        "forms/test_form_reconcile.py",
+        "materials/test_material_binding.py",
+        "materials/test_word_materials.py",
+        "company_library/test_image_quality.py",
+        "technical/test_scoring_source.py",
+    )
+    for name in shared:
+        case = root / "tests/tenders" / name
+        assert case.is_file()
+        assert any(case.is_relative_to(path) for path in paths)
 
 
 def git(*args):
@@ -186,3 +210,125 @@ def test_import_check_includes_imported_submodule(card):
     (root / "bad.py").write_text("from api.services import tenders")
     with pytest.raises(ValueError, match="bad.py:1"):
         flow.ensure_imports()
+
+
+def test_word_paragraph_addresses_preserve_identity_and_diagnostic_text(tmp_path):
+    from xml.etree import ElementTree as ET
+
+    path = tmp_path / "paragraph.xml"
+
+    def diagnostic(message):
+        case = ET.Element("testcase", classname="Word", name="paragraph")
+        ET.SubElement(case, "failure", message=message)
+        ET.ElementTree(case).write(path, encoding="utf-8")
+        return flow.read_cases(path)["Word::paragraph"]
+
+    a = "<CT_P '<w:p>' at 0x24c843d0a00>"
+    b = "<CT_P '<w:p>' at 0x1940edcbed0>"
+    short_a = "<CT_P '<w:p>...43d0a00>"
+    short_b = "<CT_P '<w:p>...edcbed0>"
+    before = diagnostic(f"assert {short_a} is {a} and {b} is not {a}")
+    assert before == diagnostic(f"assert {short_b} is {b} and {a} is not {b}")
+    assert before != diagnostic(f"assert {short_b} is {a} and {b} is not {a}")
+    assert before != diagnostic(f"assert {short_a} is {a} and {a} is not {a}")
+    assert before != diagnostic(f"assert {short_a} is {a} and {b} is {a}")
+
+    same_tail = "<CT_P '<w:p>' at 0x355543d0a00>"
+    assert diagnostic(f"{a} {same_tail}") != diagnostic(f"{a} {a}")
+    assert short_a in diagnostic(f"{a} {same_tail} {short_a}")
+    assert diagnostic(f"{short_a} {short_a}") == diagnostic(f"{short_b} {short_b}")
+    assert diagnostic(f"{short_a} {short_a}") != diagnostic(f"{short_a} {short_b}")
+    literal = "expected 42 0x24c843d0a00 <CT_R '<w:r>' at 0x24c843d0a00>"
+    assert diagnostic(literal) == "failure:" + literal
+
+
+def test_budget_stops_duplicate_review_and_finished_task(card, monkeypatch):
+    calls = []
+    monkeypatch.setattr(flow, "checks", lambda *args: calls.append(args) or {})
+    flow.main("begin", card)
+    flow.main("check", card)
+    with pytest.raises(ValueError, match="重复验收"):
+        flow.main("check", card)
+    assert len(calls) == 2
+    flow.main("watch", card)
+    with pytest.raises(ValueError):
+        flow.main("check", card, reason="环境变化")
+    flow.main("unchanged", card)
+    with pytest.raises(ValueError, match="重复复核"):
+        flow.main("watch", card)
+    Path("old.py").write_text("value = 5\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        flow.main("finish", card, reviewer="review", evidence="PASS old")
+    flow.main("check", card)
+    flow.main("watch", card)
+    with pytest.raises(ValueError):
+        flow.main("finish", card, reviewer="review", evidence="PASS premature")
+    flow.main("unchanged", card)
+    with pytest.raises(ValueError):
+        flow.main("watch", card)
+    with pytest.raises(ValueError):
+        flow.main("finish", card, reviewer="backend-worker", evidence="PASS self")
+    flow.main("finish", card, reviewer="review", evidence="PASS fixture")
+    for op in ("check", "watch", "finish"):
+        with pytest.raises(ValueError, match="任务已结束"):
+            flow.main(op, card, reason="no")
+    assert len(calls) == 3
+
+
+def test_budget_counts_failed_checks_before_execution(card, monkeypatch):
+    def fail(_, previous):
+        if previous:
+            raise ValueError("fixture")
+        return {}
+
+    monkeypatch.setattr(flow, "checks", fail)
+    flow.main("begin", card)
+    for i in range(3):
+        Path("old.py").write_text(f"value = {i+5}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="fixture"):
+            flow.main("check", card)
+    with pytest.raises(ValueError, match="上限"):
+        flow.main("check", card, reason="more")
+    with pytest.raises(ValueError, match="验收"):
+        flow.main("watch", card)
+
+
+def test_budget_stops_two_failures_without_progress(card, monkeypatch):
+    monkeypatch.setattr(flow, "checks", lambda *_: {})
+    flow.main("begin", card)
+
+    def fail(*_):
+        raise ValueError("fixture")
+
+    monkeypatch.setattr(flow, "checks", fail)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="fixture"):
+            flow.main("check", card, reason="环境复核")
+    with pytest.raises(ValueError, match="无进展"):
+        flow.main("check", card, reason="again")
+
+
+@pytest.mark.parametrize(
+    "node",
+    ["CT_Drawing '<w:drawing>'", "CT_Tc '<w:tc>'", "CT_Tbl '<w:tbl>'",
+     "CT_Body '<w:body>'", "CT_Document '<w:document>'"],
+)
+def test_word_scan_diagnostics_keep_relationships_and_values(node):
+    a = f"<{node} at 0x1234>"
+    b = f"<{node} at 0x5678>"
+    old = {"scan": f"failure:assert 2 == 1 {a} {b} {a} 0xabcd"}
+    current = f"failure:assert 2 == 1 {b} {a} {b} 0xabcd"
+    assert flow.compare_cases(old, {"scan": current})["existing"] == ["scan"]
+    for different in (
+        current.replace(a, b),
+        current.replace("2", "3", 1),
+        current.replace("0xabcd", "0xdddd"),
+        current.replace(node, "CT_P '<w:p>'"),
+        current.replace(node, "CT_Tbl '<w:tc>'"),
+    ):
+        assert flow.compare_cases(old, {"scan": different})["new_failures"] == ["scan"]
+
+    mismatch = "failure:<CT_Tbl '<w:tc>' at 0x1234>"
+    changed = mismatch.replace("1234", "5678")
+    assert flow.compare_cases({"scan": mismatch}, {"scan": changed})["new_failures"] == ["scan"]
+

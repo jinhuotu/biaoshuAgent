@@ -233,7 +233,7 @@ def test_prices_excluded_from_technical_volume(stored):
 
 
 def test_fill_reports_actual_tables_without_changing_legacy_return(stored):
-    from api.services.cablepkg.form_reconcile import table_digest
+    from api.services.tender_shared.form_reconcile import table_digest
     source = {'rows': [row('techDeviation', '', ['1', '交货时间', '合同约定时间', '按合同约定交货', '无偏差'])], 'warnings': [], 'testData': False}
     preview = service.save_preview(7, ID, service.reconcile([source]))
     selected = service.confirm(preview['id'], 7, ID, {})

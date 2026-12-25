@@ -259,6 +259,14 @@ def reconcile_generated_slots(doc, brief, *, slots=None, media=None):
                 for head in stack:
                     head['content'] = True
             continue
+        # 原表提示与紧随其后的已贴扫描件是一处位置，不能再次补图。
+        following = node.getnext()
+        if following is not None and next(following.iter(qn('w:drawing')), None) is not None:
+            present = {mark.get(qn('w:name')) for mark in following.iter(qn('w:bookmarkStart'))}
+            if any('result_' + hashlib.sha256(s.key.encode()).hexdigest()[:20] + '_img'
+                   in present and find_catalog_item([s], title=marker['title']) is not None
+                   for s in catalog):
+                continue
         title = normalized(marker['title'])
         labels = {normalized(s.title) for s in catalog} | heading_labels
         for label in sorted(labels - {''}, key=len, reverse=True):
@@ -357,7 +365,7 @@ def reconcile_generated_slots(doc, brief, *, slots=None, media=None):
 
 
 def append_section_materials(
-    doc, slots, media, keys, excluded=(), skip_keys=(), *, auth_enabled=None
+    doc, slots, media, keys, excluded=(), skip_keys=(), *, auth_enabled=None, outcomes=None
 ):
     """保留旧接口。keys 和 skip_keys 仅是历史提示，不能证明本卷已写入资料。"""
     return place_materials(
@@ -366,6 +374,7 @@ def append_section_materials(
         media,
         excluded,
         auth_enabled=auth_enabled,
+        outcomes=outcomes,
         read_sections=sections,
         resolve_anchor=resolve_material_anchor,
         insert_material=insert_material,

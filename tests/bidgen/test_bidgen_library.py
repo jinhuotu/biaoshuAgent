@@ -273,6 +273,7 @@ def test_company_profile_api_matches_the_same_library_records(tmp_path, monkeypa
     import asyncio
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from sqlalchemy import BigInteger, Integer, MetaData
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from api.deps import get_current_user
     from api.routers.bid_gen import router
@@ -287,8 +288,15 @@ def test_company_profile_api_matches_the_same_library_records(tmp_path, monkeypa
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     async def seed():
+        # SQLite 仅对 INTEGER 主键自增，转换限于这个测试库的副本。
+        metadata = MetaData()
+        for table in Base.metadata.tables.values():
+            clone = table.to_metadata(metadata)
+            for key in clone.primary_key:
+                if isinstance(key.type, BigInteger):
+                    key.type = Integer()
         async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
+            await connection.run_sync(metadata.create_all)
         async with sessions() as db:
             base = KnowledgeBase(public_id="tenderlib01", name="投标资料库", purpose="asset", status="active")
             db.add(base)

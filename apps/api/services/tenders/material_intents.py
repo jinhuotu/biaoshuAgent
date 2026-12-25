@@ -36,7 +36,7 @@ def material_source_kind(unit):
         name=compact(heading)
         if re.search(r'合同.*条款|法律法规|名词解释|术语定义|流程说明',name):
             return ''
-        if re.search(r'资格.*(?:审查|条件)|资格预审',name):
+        if re.search(r'资格.*(?:审查|条件)|资格预审|资格材料',name):
             return 'qualification'
         if re.search(r'评审办法|评分(?:标准|办法|项)|评分细则',name):
             return 'scoring'
@@ -155,8 +155,7 @@ def _units(brief: BidBrief, text: str, source_path: Path | None = None) -> list[
         for offset in range(0, len(value), 2200):
             part = value[offset:offset + 2200]
             units.append(SourceUnit('u' + str(len(units)), part, section, level,[title for _,title in stack[:-1]]))
-    # Retain section/evidence boundaries while combining adjacent tiny Word
-    # paragraphs. The review protocol must not emit thousands of coverage IDs.
+    # 逐段保留原始层级和证据，避免免交条款与相邻的必交项混在同一单元。
     packed = []
     seen_units = set()
     for unit in units:
@@ -164,12 +163,7 @@ def _units(brief: BidBrief, text: str, source_path: Path | None = None) -> list[
         if signature in seen_units:
             continue
         seen_units.add(signature)
-        if (packed and packed[-1].section == unit.section
-                and packed[-1].parents == unit.parents
-                and len(packed[-1].text) + len(unit.text) < 1800):
-            packed[-1].text += '\n' + unit.text
-        else:
-            packed.append(unit)
+        packed.append(unit)
     return packed
 
 
@@ -275,9 +269,9 @@ def _catalog(catalog):
 
 
 def apply_demand_slots(brief: BidBrief, demands):
-    from api.services.cablepkg.material_binding import normalize_demands
+    from api.services.tender_shared.material_binding import normalize_demands
     demands = normalize_demands(brief, demands)
-    from api.services.cablepkg.word_materials import material_title_valid
+    from api.services.tender_shared.word_materials import material_title_valid
     invalid_keys = {slot.key for slot in brief.extraPlaceholders if not material_title_valid(slot.title)}
     invalid_keys.update(demand.slotKey for demand in demands if not material_title_valid(demand.title))
     brief.extraPlaceholders = [slot for slot in brief.extraPlaceholders if slot.key not in invalid_keys]
@@ -364,10 +358,8 @@ async def recognize_material_demands(brief: BidBrief, *, catalog=None, text='', 
         apply_demand_slots(brief, _with_explicit_demands(brief,list(brief.materialDemands),catalog))
         return brief.materialIntentNotes
     demands = []
-    review_units = [unit for unit in units if (
-        _ACTION.search(unit.text) or _ARTIFACT.search(unit.text)
-        or _ARTIFACT.search(unit.section) or re.search(r'《|「|评分|废标|否决', unit.text)
-    )]
+    # 权威章节已在上游筛选，不能再用资料名称词表排除陌生附件。
+    review_units = units
     logger.info('material routing total_units=%s semantic_units=%s local_units=%s source_chars=%s',
                 len(units), len(review_units), len(units)-len(review_units), sum(len(u.text) for u in units))
     chunks, chunk, size = [], [], 0
@@ -519,7 +511,7 @@ async def recognize_material_demands(brief: BidBrief, *, catalog=None, text='', 
         if unit.section in held:
             continue
         held.add(unit.section)
-        demands.append(_demand(brief,unit,'资料要求待核对',
+        demands.append(_demand(brief,unit,'本节资料核对提示',
             '本区段资料要求尚未完成语义核验，请对照原招标文件检查，勿视为无资料需求。',
             catalog,review=True))
     if pending:
@@ -596,8 +588,18 @@ def sync_material_outcomes(target, rendered):
 
 def enforce_material_outcomes(doc, brief, *, media=None, slots=None, volume='full'):
     """Supplement list sections only; source forms never receive synthetic blocks."""
-    from api.services.tenders.section_materials import append_section_materials, fill_form_gaps
+    from docx.oxml.ns import qn
+
     from api.services.tenders.format_index import toc_block_ids
+    from api.services.tenders.material_identity import file_identity
+    from api.services.tenders.material_ownership import material_files
+    from api.services.tenders.section_index import _heading_text, _text
+    from api.services.tenders.section_materials import (
+        append_section_materials,
+        fill_form_gaps,
+        sections,
+    )
+
     demands = [d for d in brief.materialDemands if applicable(d, brief, volume)]
     catalog = {s.key: s for s in slots or []}
     for demand in demands:
@@ -606,13 +608,55 @@ def enforce_material_outcomes(doc, brief, *, media=None, slots=None, volume='ful
                 key=demand.slotKey, title=demand.title, hint=demand.text,
                 attachToSection=demand.section)
     fill_form_gaps(doc, brief)
+    excluded = toc_block_ids(doc)
+    outcomes = {}
+    forms = [d for d in demands if d.mode == 'form']
+    if forms and brief.bidderName:
+        for head, body, _ in sections(doc, set(excluded)):
+            for demand in forms:
+                if compact(_heading_text(head)) != compact(demand.section):
+                    continue
+                for table in (node for node in body if node.tag == qn('w:tbl')):
+                    rows = [row.findall(qn('w:tc')) for row in table.findall(qn('w:tr'))]
+                    if any(len(cells) == 2 and compact(_text(cells[0])).rstrip('：:') == '投标人'
+                           and compact(_text(cells[1])) == compact(brief.bidderName)
+                           for cells in rows):
+                        outcomes[demand.slotKey] = 'filled'
+                        catalog.pop(demand.slotKey, None)
+
+    # 只合并同一所属章节、已经通过资料校验的相同文件，不跨卷或跨主体复用。
+    shared, owners, cache = {}, {}, {}
+    if media:
+        media = dict(media)
+        for demand in demands:
+            key = demand.slotKey
+            if key not in catalog or not key.startswith('material_') or not demand.section:
+                continue
+            files = material_files(catalog[key], media)
+            unique = []
+            for path in files:
+                identity = (demand.section, file_identity(path, cache))
+                owner = owners.setdefault(identity, key)
+                if owner == key:
+                    unique.append(path)
+                else:
+                    shared.setdefault(key, set()).add(owner)
+            if key in shared:
+                media[key] = unique
+                if not unique:
+                    catalog.pop(key)
     notes, handled = append_section_materials(
-        doc, list(catalog.values()), media, [d.slotKey for d in demands], toc_block_ids(doc),
-        auth_enabled=brief.authEnabled)
+        doc, list(catalog.values()), media, [d.slotKey for d in demands], excluded,
+        auth_enabled=brief.authEnabled, outcomes=outcomes)
     for demand in demands:
-        # Do not claim an exemption is a generated placeholder.
-        if demand.slotKey in handled:
-            demand.placements[volume] = 'section-end'
-        else:
-            demand.placements[volume] = 'source-preserved'
+        key = demand.slotKey
+        status = outcomes.get(key, '')
+        if key in shared:
+            if not all(outcomes.get(owner) == 'pasted' for owner in shared[key]):
+                status = ''
+            elif key not in catalog:
+                status = 'pasted'
+        demand.outcomes[volume] = status
+        inserted = key in handled or status == 'pasted'
+        demand.placements[volume] = 'section-end' if inserted else 'source-preserved'
     return notes

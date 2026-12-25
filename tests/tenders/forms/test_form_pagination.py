@@ -138,7 +138,7 @@ def test_source_heading_with_leading_page_break_stays_with_filled_table(tmp_path
 
 
 def test_final_pagination_collapses_bare_break_before_heading_and_is_idempotent():
-    from api.services.cablepkg.form_pagination import normalize_duplicate_page_breaks
+    from api.services.tender_shared.form_pagination import normalize_duplicate_page_breaks
     doc=Document();doc.add_paragraph('上章正文');doc.add_page_break();doc.add_paragraph('')
     head=doc.add_paragraph('货物清单单价分析表');head.paragraph_format.page_break_before=True
     table=doc.add_table(rows=1,cols=1);table.cell(0,0).text='数据须保留'
@@ -153,7 +153,7 @@ def test_final_pagination_collapses_bare_break_before_heading_and_is_idempotent(
 
 
 def test_final_pagination_keeps_source_title_and_subtitle_on_same_page():
-    from api.services.cablepkg.form_pagination import normalize_duplicate_page_breaks
+    from api.services.tender_shared.form_pagination import normalize_duplicate_page_breaks
     doc=Document();doc.add_paragraph('上一章')
     chapter=doc.add_paragraph('3.货物组件材料配置表（格式）')
     subtitle=doc.add_paragraph('货物组件材料配置表（格式）');subtitle.paragraph_format.page_break_before=True
@@ -164,10 +164,11 @@ def test_final_pagination_keeps_source_title_and_subtitle_on_same_page():
 
 
 def test_final_pagination_preserves_sections_images_and_trailing_breaks():
-    from api.services.cablepkg.form_pagination import normalize_duplicate_page_breaks
     from docx.enum.section import WD_SECTION
     from docx.enum.text import WD_BREAK
     from docx.oxml import OxmlElement
+
+    from api.services.tender_shared.form_pagination import normalize_duplicate_page_breaks
     doc=Document();doc.add_paragraph('原文').add_run().add_break(WD_BREAK.PAGE)
     doc.add_section(WD_SECTION.NEW_PAGE)
     image=doc.add_paragraph();image._p.append(OxmlElement('w:drawing'))

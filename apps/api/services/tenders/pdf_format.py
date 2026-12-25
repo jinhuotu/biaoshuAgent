@@ -1052,6 +1052,14 @@ def assemble_from_word_format(
     doc = Document(str(src))
     kind = _format_file_kind(src)
     vol = (volume or "").strip().lower()
+    if vol in {"business", "technical"}:
+        from api.services.tenders.volume_rules import BUSINESS_SLOT_KEYS, TECHNICAL_SLOT_KEYS
+
+        foreign = TECHNICAL_SLOT_KEYS if vol == "business" else BUSINESS_SLOT_KEYS
+        if catalog_slots is not None:
+            catalog_slots = [s for s in catalog_slots if s.key not in foreign]
+        if catalog_media is not None:
+            catalog_media = {k: v for k, v in catalog_media.items() if k not in foreign}
     _drop_invite_chrome(doc)
     slice_notes: list[str] = []
     scoring_slice_kinds = {}
@@ -3941,11 +3949,17 @@ def _attach_library(
         _ANCHOR_WORDS, attach_media_at_anchor, drop_trailing_orphan_images, find_material_anchor,
     )
 
-    notes, attempted, anchored = [], set(), set()
+    from api.services.tenders.scan_placement import place_template_scans
+
+    notes, anchored = place_template_scans(
+        doc, brief, media, slots, volume, set(global_pasted or ())
+    )
+    attempted = set(anchored)
+    replaced = set()
     if volume != 'technical':
         for key in _ANCHOR_WORDS:
             files = list((media or {}).get(key) or [])
-            if not files or key in (global_pasted or ()):
+            if not files or key in (global_pasted or ()) or key in anchored:
                 continue
             if key == 'id_agent' and not getattr(brief, 'authEnabled', False):
                 continue
@@ -3959,10 +3973,11 @@ def _attach_library(
             notes.append(f'material anchor key={key} rule={anchor[1]} inserted={n}')
             if n:
                 anchored.add(key)
+                replaced.add(key)
             errors = getattr(doc.element, '_material_anchor_issues', {}).get(key, [])
             if errors or not n:
                 notes.append(f"资料「{key}」未能全部插入，已保留占位框，请人工粘贴：" + '、'.join(errors or ['未插入图片']))
-        drop_trailing_orphan_images(doc, anchored)
+        drop_trailing_orphan_images(doc, replaced)
     legacy_notes, placed = place_library_scans(
         doc, brief, media, slots, skip_keys=attempted, global_pasted=global_pasted, volume=volume)
     notes.extend(legacy_notes)

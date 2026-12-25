@@ -24,7 +24,13 @@ def test_fixed_sources_preserve_entire_original_xml_and_have_one_result(fixture,
     media={s.key:([scan] if i==0 else []) for i,s in enumerate(slots)}
     sm.append_section_materials(doc,slots,media,[s.key for s in slots])
     plans={p['slot'].key:p for p in doc._element._material_plans.values()}
-    report=material_output_coverage(doc,plans)
+    # 原件中的五项附件与手工指定的三项一起核对，缓存只保留决策，不持有 Word 节点。
+    expected={s.title:i for i,s in enumerate(slots)}
+    if fixture.name!='unseen-table.docx':
+        expected.update({'法定代表人身份证':0,'陌生佐证':1,'登记证明':1,'信用证明':1,'任职证明':2})
+    assert len(plans)==len(expected) and {p['slot'].title for p in plans.values()}==set(expected)
+    owners={key:slots[expected[p['slot'].title]].attachToSection for key,p in plans.items()}
+    report=material_output_coverage(doc,owners)
     assert report['outputs']==report['expected'] and not report['duplicates'] and not report['unmet']
     assert sum(row['img'] for row in report['rows'])==1
     assert len(list(doc.element.body.iter(qn('w:drawing'))))==1
@@ -32,18 +38,22 @@ def test_fixed_sources_preserve_entire_original_xml_and_have_one_result(fixture,
     for block,xml in original:
         assert block.getparent() is doc.element.body and block.xml==xml
     assert not [br for br in doc.element.body.iter(qn('w:br')) if br.get(qn('w:type'))=='page']
-    assert not list(doc.element.body.iter(qn('w:pageBreakBefore')))
+    assert all(flag.val is False for flag in doc.element.body.iter(qn('w:pageBreakBefore')))
     positions={b:i for i,b in enumerate(doc.element.body)}
     for mark in doc.element.body.iter(qn('w:bookmarkStart')):
         name=mark.get(qn('w:name'),'')
         if not name.startswith('result_'):continue
         host=mark.getparent()
         assert host.tag==qn('w:p') and host.getparent() is doc.element.body
+        plan=next(p for k,p in plans.items() if name.startswith('result_'+hashlib.sha256(k.encode()).hexdigest()[:20]))
+        title=plan['slot'].title
         if name.endswith('_box'):
             assert host.find('w:pPr/w:pBdr',host.nsmap) is not None
-            assert '所需材料' in sm._text(host)
-        plan=next(p for k,p in plans.items() if name.startswith('result_'+hashlib.sha256(k.encode()).hexdigest()[:20]))
-        assert positions[host]>positions[plan['anchor']]
+            assert title in sm._text(host) and '在此粘贴扫描件' in sm._text(host)
+        else:
+            assert title==slots[0].title and next(host.iter(qn('w:drawing')),None) is not None
+        head,body=eligible[expected[title]]
+        assert positions[host]>positions[body[-1] if body else head]
     once=doc.element.xml
     sm.append_section_materials(doc,slots,media,[s.key for s in slots])
     assert doc.element.xml==once
@@ -63,7 +73,7 @@ def test_all_27_owned_keys_enter_pending_even_with_no_attachment_cue():
     last._p.append(start);last._p.append(end)
     original=[(b,b.xml) for b in doc.element.body]
     notes,handled=sm.append_section_materials(doc,slots,{},[s.key for s in slots])
-    report=material_output_coverage(doc,{p['slot'].key:p for p in doc._element._material_plans.values()})
+    report=material_output_coverage(doc,{s.key:s.attachToSection for s in slots})
     assert len(handled)==report['outputs']==report['expected']==27
     assert all(r['count']==r['occurrences']==r['box']==1 for r in report['rows'])
     assert all(b.xml==xml for b,xml in original)

@@ -131,6 +131,11 @@ def sections(doc, excluded, *, read_numbering=numbering_info):
         )
         if numbered_heading:
             rank = info[-1]
+        elif el.tag == qn("w:p") and not info and not re.search(r"[。；;]", text):
+            # 部分原件仅保留段落层级，缺失列表编号定义。
+            level = el.find("w:pPr/w:numPr/w:ilvl", el.nsmap)
+            if level is not None and level.getparent().find(qn("w:numId")) is None:
+                rank = level.val + 1
         manual_sub = bool(
             re.match(r"^\s*[（(][一二三四五六七八九十]+[）)]", text)
             and len(text) < 100

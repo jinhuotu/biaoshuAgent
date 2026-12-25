@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
@@ -157,7 +159,14 @@ def _extract_rar(archive: Path, target: Path, label: str) -> list[tuple[str, Pat
             raise
 
     try:
-        if kind == "bsdtar":
+        if kind == "bsdtar" and os.name == "nt":
+            # Windows tar 读管道可能返回空成功。用无压缩的 gzip 流避免回读内层 ZIP 尾部。
+            with tempfile.TemporaryDirectory(prefix="bidgen-rar-") as folder:
+                wrapped = Path(folder) / "input.rar.gz"
+                with archive.open("rb") as source, gzip.open(wrapped, "wb", compresslevel=0) as out:
+                    shutil.copyfileobj(source, out, 1 << 20)
+                return_code = run(_rar_command(kind, executable, wrapped, target))
+        elif kind == "bsdtar":
             # RAR 里若原样存放着 ZIP，bsdtar 按文件读取会把整个包误判成 ZIP；管道输入可避免。
             return_code = run_piped([executable, "-xf", "-", "-C", str(target)])
             if return_code != 0:

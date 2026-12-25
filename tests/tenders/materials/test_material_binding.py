@@ -1,5 +1,5 @@
 """Independent, manually labelled requirement migration examples."""
-from api.services.cablepkg.material_binding import normalize_demands
+from api.services.tender_shared.material_binding import normalize_demands
 from api.services.tenders.schema import BidBrief, MaterialDemand, PlaceholderItem
 
 BUNDLE = '投标人自述的企业名称变更原因说明、市场监督管理部门出具的名称变更证明相关证明材料、有权机构出具的资格资质变更证明等相关证明材料'
@@ -103,7 +103,7 @@ def test_name_change_word_reuse_keeps_distinct_authority_proof_frames(tmp_path):
     from docx import Document
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from api.services.cablepkg.word_materials import apply,prune_placeholder_boxes
+    from api.services.tender_shared.word_materials import apply,prune_placeholder_boxes
     from api.services.tenders.native_format import _import_form_xml
     title='8.'+BUNDLE+'（如有）'
     doc=Document();doc.add_heading(title,1)

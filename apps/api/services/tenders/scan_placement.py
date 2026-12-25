@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import re
-from hashlib import sha1
+from hashlib import sha1, sha256
+from pathlib import Path
 
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
+from docx.text.paragraph import Paragraph
 
 ALIASES = {
     "id_legal": ("法定代表人身份证", "法人身份证", "法定代表人身份证明"),
@@ -139,7 +141,7 @@ def _pictures(doc, anchor, files, key=""):
 
     def insert(stream, size, width, height, full_page=False):
         w, h = _fit_cm(*size, max_w=width, max_h=height)
-        from api.services.cablepkg.image_quality import image_png
+        from api.services.tender_shared.image_quality import image_png
         with Image.open(stream) as source:
             stream = image_png(source, width_cm=w, height_cm=h)
         p = doc.add_paragraph(style="Normal")
@@ -222,15 +224,168 @@ def _defer_boundary(doc, anchor, cursor):
     cursor.addnext(carrier._p)
 
 
-def place_library_scans(doc, brief=None, media=None, slots=None, skip_keys=None, global_pasted: set[str] | None = None, volume=''):
-    from api.services.tenders.section_materials import append_section_materials
+def _scan_targets(doc, catalog, excluded):
+    from api.services.tenders.section_index import _body_block, sections
+
+    names = {key: (*ALIASES.get(key, ()), slot.title) for key, slot in catalog.items()}
+    targets, last = {}, {}
+    for head, blocks, _ in sections(doc, excluded):
+        title = _text(head)
+        if re.search(r"合同.*条款|流程说明|名词解释", title):
+            excluded.update([head, *blocks])
+            continue
+        for key, labels in names.items():
+            if any(label and label in title for label in labels):
+                last[key] = blocks[-1] if blocks else head
+
+    context = ""
+    for para in doc.element.body.iter(qn("w:p")):
+        block = _body_block(para)
+        if block in excluded:
+            context = ""
+            continue
+        text = _compact(_text(para))
+        if text and (_heading(para, doc) or text.endswith("授权委托书")):
+            context = text
+        if next(para.iter(qn("w:drawing")), None) is not None:
+            continue
+        frame = not text and (_frame(para) or _cell_frame(para))
+        if not frame and not _CUE.search(text):
+            continue
+        prev = block.getprevious()
+        if frame:
+            previous = _text(prev) if prev is not None and prev not in excluded else ""
+            text = _compact(previous) if _CUE.search(previous) else context
+        keys = {key for key, labels in names.items()
+                if any(label and _compact(label) in text for label in labels)}
+        keys -= {"id_legal", "id_agent"}
+        if "身份证" in text:
+            agent = "代理" in text or ("委托" in context and "法定" not in text)
+            keys.add("id_agent" if agent else "id_legal")
+        if frame and len(keys) != 1:
+            continue
+        for key in sorted(keys):
+            sites = targets.setdefault(key, [])
+            if frame and sites and sites[-1] is prev:
+                sites.pop()
+            sites.append(para)
+    return targets, last
+
+
+def _place_pages(doc, anchor, pages, token):
+    from api.services.tenders.word_bookmarks import _bookmark_paragraph
+
+    cursor = anchor
+    host = pages[0]
+    if not _text(anchor).strip() and _frame(anchor):
+        for run in list(host.findall(qn("w:r"))):
+            anchor.append(run)
+        host.getparent().remove(host)
+        pages = pages[1:]
+        host = anchor
+    for page in pages:
+        cursor.addnext(page)
+        cursor = page
+    _defer_boundary(doc, anchor, cursor)
+    cell = _cell(anchor)
+    if cell is not None:
+        row = next(cell.iterancestors(qn("w:tr")))
+        for h in row.findall("w:trPr/w:trHeight", row.nsmap):
+            h.set(qn("w:hRule"), "atLeast")
+    _bookmark_paragraph(Paragraph(host, doc), token)
+
+
+def place_template_scans(doc, brief, media, slots, volume, skipped):
+    """原表明确的粘贴位置优先；已经规划的章节仍交给共用写入器。"""
+    from api.services.tenders.directory_guard import directory_blocks
     from api.services.tenders.format_index import toc_block_ids
-    notes, handled = append_section_materials(
-        doc, slots or [], media,
-        list(media or {}), toc_block_ids(doc),
-        set(skip_keys or ()) | set(global_pasted or ()),
-        auth_enabled=brief.authEnabled if brief is not None else None,
-    )
+    from api.services.tenders.material_identity import file_identity, material_key_aliases
+    from api.services.tenders.material_ownership import material_files
+    from api.services.tenders.material_slots import DEFAULT_SLOTS
+    from api.services.tenders.volume_rules import slot_volume
+
+    if not media or getattr(doc._element, "_material_plans", None):
+        return [], set()
+    catalog = {s.key: s for s in DEFAULT_SLOTS}
+    catalog.update({s.key: s for s in slots or []})
+    aliases = material_key_aliases(catalog.values(), preferred_keys=(s.key for s in DEFAULT_SLOTS))
+    protected = set(directory_blocks(doc)) | set(toc_block_ids(doc))
+    targets, last = _scan_targets(doc, catalog, protected)
+    notes, handled = [], set()
+    existing = {m.get(qn("w:name"), "") for m in doc.element.body.iter(qn("w:bookmarkStart"))
+                if next(m.getparent().iter(qn("w:drawing")), None) is not None}
+    seen, cache = set(), {}
+    available = {aliases.get(k, k) for k, files in media.items() if files}
+    for key in targets:
+        if key in catalog and key not in available and not slots:
+            notes.append(f"缺{catalog[key].title}，已保留原占位。")
+    for key in sorted(available):
+        members = {k for k in media if aliases.get(k, k) == key} | {key}
+        slot = catalog.get(key)
+        if not slot or members & skipped or key == "tech_drawings":
+            continue
+        if volume in {"business", "technical"} and slot_volume(key, slot.title) != volume:
+            continue
+        token = "result_" + sha256(key.encode()).hexdigest()[:20] + "_img"
+        if token in existing or any(
+            name.startswith(_prefix(k)) for k in members for name in existing
+        ):
+            handled.update(members)
+            continue
+        sites = targets.get(key, [])
+        if key == "id_agent" and not getattr(brief, "authEnabled", False):
+            sites = [p for p in sites if not re.search(r"如有|若有|如需|若需", _text(p))]
+            if not sites:
+                continue
+        if not sites and key in last:
+            sites = [last[key]]
+        raw = [p for k in sorted(members) for p in media.get(k) or []]
+        files = material_files(slot, {key: raw})
+        if not files:
+            continue
+        if not sites and not protected and not volume and not slots and (
+            (key == "id_legal" and "id_agent" in targets)
+            or (not last and not targets and any(_frame(p._p) for p in doc.paragraphs))
+        ):
+            sites = [doc.add_paragraph("其他资料", style="Heading 1")._p]
+            notes.append(f"未找到{slot.title}的明确位置，归至文末其他资料。")
+        used = set()
+        for index, site in enumerate(sites):
+            selected = [p for p in _matching_files(key, site, files)
+                        if file_identity(p, cache) not in used
+                        and (site, file_identity(p, cache)) not in seen]
+            if not selected:
+                continue
+            pages, errors = _pictures(doc, site, selected, key)
+            errors.extend(Path(p).name for p in raw if not Path(p).is_file())
+            if errors:
+                notes.append(f"资料「{key}」未能全部插入：" + "、".join(errors))
+            if pages:
+                marker = _prefix(key) + str(index) if used else token
+                _place_pages(doc, site, pages, marker)
+                handled.update(members)
+                for path in selected:
+                    if path.name not in errors:
+                        used.add(file_identity(path, cache))
+                        seen.add((site, file_identity(path, cache)))
+    return notes, handled
+
+
+def place_library_scans(doc, brief=None, media=None, slots=None, skip_keys=None,
+                        global_pasted: set[str] | None = None, volume=''):
+    from api.services.tenders.format_index import toc_block_ids
+    from api.services.tenders.section_materials import append_section_materials
+
+    skipped = set(skip_keys or ()) | set(global_pasted or ())
+    notes, handled = place_template_scans(doc, brief, media, slots, volume, skipped)
+    remaining = [s for s in slots or [] if s.key not in handled | set(skip_keys or ())]
+    if remaining or not (handled or skip_keys):
+        extra, placed = append_section_materials(
+            doc, remaining, media, list(media or {}), toc_block_ids(doc), skipped,
+            auth_enabled=getattr(brief, "authEnabled", None),
+        )
+        notes.extend(extra)
+        handled.update(placed)
     if global_pasted is not None:
         global_pasted.update(handled)
     return notes, handled

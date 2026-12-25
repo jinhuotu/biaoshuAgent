@@ -19,6 +19,7 @@ from docx.oxml.ns import qn
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.services.bidgen.archive import ARCHIVE_SUFFIXES, flatten_entries
+from api.services.bidgen.corpus import CorpusIndex, adapt
 from api.services.bidgen.fusion_proofs import resolve_proofs
 from api.services.tenders.confirmed_form import LABELS, ConfirmedBatch, OriginalForm
 from api.services.tenders.schema import BidBrief
@@ -176,6 +177,42 @@ def _collect(service, state, package, stage, issues, warnings, lots, profile=Non
             groups.setdefault(group, []).append((form, entry.name in clarifications,
                                                   sorted(referenced_from.get(entry.name, []))))
     return groups
+
+
+def corpus_suggestions(service, batch, brief):
+    if any(form.blind_title or form.layout.get("blindRequired") for form in batch.forms):
+        return {}
+    targets = {}
+    for form in batch.forms:
+        for section in form.sections:
+            start = (section.get("bodyBlock") or 0) - form.layout.get("firstBlock", 1) + 1
+            if start in form.inactive or section["mode"] != "draft":
+                continue
+            if section["applicability"] == "excluded":
+                continue
+            for target in section.get("targets", []):
+                key = target["id"]
+                # 同一响应在多个位置出现时不能确定原表归属。
+                unique = key not in targets and target["anchor"] and key not in form.responses
+                targets[key] = target if unique else None
+    if not targets:
+        return {}
+    index = CorpusIndex(service.corpus.load())
+    values = dict(project=brief.projectName, owner=brief.tenderer, company=brief.bidderName)
+    suggestions = {}
+    used = set()
+    for key, target in targets.items():
+        if not target:
+            continue
+        match = index.best_for(target["factor"], target["rule"])
+        if not match:
+            continue
+        source = index.sources[match["source"]]
+        text = "\n".join(adapt(match, source, values))
+        if text and text not in used and len(text) <= 20000:
+            suggestions[key] = dict(text=text, source=source["name"], section=match["title"])
+            used.add(text)
+    return suggestions
 
 
 def prepare(service, state, body, stage, owner):

@@ -12,8 +12,10 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from api.services.bidgen import viewer
 from api.services.bidgen.archive import flatten_entries
 from api.services.bidgen.docx_reader import blocks_to_text, read_docx_blocks
+from api.services.bidgen.preview import cached_pdf
 from api.services.tenders.assets import tender_invitations_dir, tenders_output_dir
 from common.errors import AppError, ErrorCode
 
@@ -98,6 +100,40 @@ def stored_file(item: dict) -> Path:
     if not path.is_file():
         raise AppError(ErrorCode.NOT_FOUND, "任务文件已丢失", status_code=404)
     return path
+
+
+def version_file(source: dict, name: str, generated_at: str | None, digest: str, pdf: bool) -> Path:
+    return _version_data(source, name, generated_at, digest, pdf)[0]
+
+
+def preview_index(source, name, generated_at, digest):
+    path, task, label = _version_data(source, name, generated_at, digest, True)
+    return viewer.index(path, viewer.locations(task.get("fusionManifest") or {}, label))
+
+
+def _version_data(source, name, generated_at, digest, pdf):
+    if not same_version(source, {"generatedAt": generated_at, "contentDigest": digest}):
+        raise AppError(ErrorCode.CONFLICT, "标书版本已更新，请重新打开任务", status_code=409)
+    manifest = read_manifest(source)
+    item = next((f for f in manifest["files"] if f["name"] == name), None)
+    if not item or (pdf and (
+        manifest["task"].get("mode") != "fusion"
+        or not name.lower().endswith(".docx")
+        or not item["stored"].endswith(".docx")
+    )):
+        raise AppError(ErrorCode.NOT_FOUND, "任务文件不存在", status_code=404)
+    path = stored_file(item)
+    if path.is_symlink():
+        raise AppError(ErrorCode.VALIDATION, "任务文件路径异常", status_code=422)
+    content = path.read_bytes() if pdf else None
+    actual = sha256(content).hexdigest() if content is not None else file_digest(path)
+    if actual != item["sha256"]:
+        raise AppError(ErrorCode.VALIDATION, "任务文件已被修改，请重新生成", status_code=422)
+    if content is None:
+        return path, None, None
+    version = source["snapshot"]
+    preview = cached_pdf(path.parent / ".previews" / version, version, name, actual, content)
+    return preview, manifest["task"], item.get("label")
 
 
 def is_available(source: dict) -> bool:
@@ -211,4 +247,12 @@ def discard_snapshot(source: dict) -> None:
     folder = tenders_output_dir()
     for item in snapshot["files"]:
         _remove(folder / item["stored"])
+    cache = folder / ".previews" / source["snapshot"]
+    if cache.is_dir() and not cache.is_symlink():
+        for preview in cache.glob("*.pdf"):
+            _remove(preview)
+        try:
+            cache.rmdir()
+        except OSError:
+            logger.warning("任务预览目录清理失败 path=%s", cache, exc_info=True)
     _remove(_snapshot_path(source["snapshot"]))

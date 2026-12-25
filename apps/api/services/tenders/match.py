@@ -75,7 +75,7 @@ def attachment_source_kind(headings, *, format_fragment=False):
 
 def attachment_requirement_allowed(title, evidence=''):
     """A submission material, not the invitation or a future-stage form."""
-    from api.services.cablepkg.word_materials import material_title_valid
+    from api.services.tender_shared.word_materials import material_title_valid
     if not material_title_valid(title):return False
     title=compact_title(title)
     if not title:return False

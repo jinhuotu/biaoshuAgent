@@ -95,7 +95,7 @@ def word_binding_outline(brief: BidBrief, entries: list[dict]) -> list[dict]:
     from docx import Document
     from docx.oxml.ns import qn
 
-    from api.services.cablepkg.word_materials import _region, _toc, section_key, text
+    from api.services.tender_shared.word_materials import _region, _toc, section_key, text
     from api.services.tenders.outline import classify_kind
     from api.services.tenders.pdf_format import _word_format_file
 
@@ -336,7 +336,7 @@ async def match_attachments(
     word_bindings: list[dict],
 ) -> dict:
     """按实际送入生成器的附件计数，已成功放置的 Word 由装配结果单独核销。"""
-    from api.services.cablepkg.word_materials import reconcile_match
+    from api.services.tender_shared.word_materials import reconcile_match
     from api.services.tenders.library_kb import list_library_items
     from api.services.tenders.match import build_attachment_match
     from api.services.tenders.placeholders import collect_slots

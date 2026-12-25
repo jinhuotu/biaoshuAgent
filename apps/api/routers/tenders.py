@@ -48,7 +48,6 @@ from api.services.tenders.records import (
     ACTION_PASS,
     ACTION_REJECT,
     clear_mine_records,
-    create_record_from_generate,
     decide_approval,
     delete_record,
     get_record,
@@ -700,13 +699,9 @@ async def tenders_upload_history_bid(
 
 @router.post("/generate")
 async def tenders_generate(body: BidBrief, db: DbSession, user: CurrentUser):
-    payload = await create_record_from_generate(
-        db,
-        body,
-        user_id=int(user.id),
-        username=user.username or "",
+    raise AppError(
+        ErrorCode.BAD_REQUEST, "旧模型已停止新建，请从 AI标书生成上传招标文件", status_code=410
     )
-    return ok(payload)
 
 
 @router.get("/records")

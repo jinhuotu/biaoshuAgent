@@ -261,8 +261,3 @@ def ensure_coverage(ctx: ComposeContext, facts: dict, draft: Draft, rule: str) -
             draft.children.append((aspect, writer.aspect_blocks(aspect)))
             added.append(aspect)
     return {"aspects": aspects, "added": added}
-
-
-def coverage_table(records: list[dict]) -> dict | None:
-    rows = [[r["factor"], "、".join(r["aspects"]) or "—", "、".join(r["added"]) or "无"] for r in records if r["aspects"]]
-    return table(["评分要素", "评审要点", "自检补写"], rows) if rows else None

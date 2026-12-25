@@ -66,7 +66,7 @@ def test_credit_moves_from_stale_parent_to_dedicated_query_section(tmp_path,has_
     assert marks[0].get(qn('w:name')).endswith('_img' if has_file else '_box')
     assert all(b.xml==xml for b,xml in original)
     assert all(not p['fallback'] for p in doc._element._material_plans.values())
-    assert not list(doc.element.body.iter(qn('w:pageBreakBefore')))
+    assert all(flag.val is False for flag in doc.element.body.iter(qn('w:pageBreakBefore')))
     once=doc.element.xml;append_section_materials(doc,[slot],{},['credit']);assert doc.element.xml==once
 
 
@@ -74,8 +74,11 @@ def test_unknown_is_not_dumped_in_original_other_qualification_bucket():
     doc=Document();doc.add_paragraph('资格审查其他材料',style='Heading 1');p=doc.add_paragraph('原版说明')
     notes,_=append_section_materials(doc,[PlaceholderItem(key='unknown',title='陌生核验凭证',attachToSection='不存在的条目')],{},['unknown'])
     assert any('兜底' in n for n in notes)
-    assert any(x.text=='其他资料（待核对归属）' for x in doc.paragraphs)
-    assert next(iter(doc._element._material_plans.values()))['head'] is not p._p.getprevious()
+    fallback=next(x for x in doc.paragraphs if x.text=='其他资料（待核对归属）')
+    mark,=results(doc)
+    positions={el:i for i,el in enumerate(doc.element.body)}
+    assert positions[p._p]<positions[fallback._p]<positions[mark.getparent()]
+    assert '陌生核验凭证' in ''.join(t.text or '' for t in mark.getparent().iter(qn('w:t')))
 
 
 @pytest.mark.parametrize('key,titles',[('license',['营业执照','营业执照副本扫描件']),('credit',['信用截图','信用查询截图'])])

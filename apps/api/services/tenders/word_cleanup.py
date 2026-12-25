@@ -1110,7 +1110,11 @@ def clean_visible_prompts(doc: Document) -> tuple[int, int]:
             suffix = "" if any(word in name for word in ("扫描件", "证明", "证书")) else "扫描件"
             return f"本表后附：{name}{suffix}。"
 
-        text = material_pattern.sub(material_replacement, text)
+        if (
+            element.find("w:pPr/w:pBdr", element.nsmap) is None
+            or not material_pattern.fullmatch(text)
+        ):
+            text = material_pattern.sub(material_replacement, text)
         for pattern in patterns:
             text = pattern.sub("", text)
         text = text.replace("\u3010\u5f85\u8865\u5145\u3011", "").replace("需补充材料", "")

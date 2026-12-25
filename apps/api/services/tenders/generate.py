@@ -157,7 +157,7 @@ def _delivery_files(doc: VolumeDocument, qualification: Path | None) -> dict[str
 
 def _inspect_images(dest: Path, warnings: list[str]) -> dict:
     """依据最终排版尺寸提示低清图片，保持逐图告警顺序。"""
-    from api.services.cablepkg.image_quality import inspect_docx
+    from api.services.tender_shared.image_quality import inspect_docx
 
     image_quality = inspect_docx(dest)
     for image in image_quality["images"]:

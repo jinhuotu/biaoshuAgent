@@ -4,7 +4,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm
 from PIL import Image
 
-from api.services.cablepkg.word_materials import apply, fill_tables
+from api.services.tender_shared.word_materials import apply, fill_tables
 from api.services.tenders.native_format import _import_form_xml
 
 
@@ -72,7 +72,7 @@ def test_changed_version_cannot_overwrite_target(tmp_path):
 
 
 def test_stable_binding_handles_source_title_alias_and_version_changes():
-    from api.services.cablepkg.word_materials import bind
+    from api.services.tender_shared.word_materials import bind
     outline = [{"id": "section7", "title": "7.技术服务，包括培训、安装指导等"}]
     entry = dict(documentId="doc19", itemId="item19", title="技术服务方案（培训、安装指导）", hash="a" * 64, eligible=True)
     first, notes = bind(outline, [entry])
@@ -87,7 +87,7 @@ def test_stable_binding_handles_source_title_alias_and_version_changes():
 
 
 def test_binding_does_not_choose_between_two_versions_or_treat_report_list_as_report():
-    from api.services.cablepkg.word_materials import bind
+    from api.services.tender_shared.word_materials import bind
     entries = [dict(documentId=str(i), itemId="p", title="售后服务保障及承诺", hash="a" * 64, eligible=True) for i in range(2)]
     bindings, review = bind([{"id": "after", "title": "8.售后服务保障及承诺"}], entries)
     assert bindings == []
@@ -138,7 +138,7 @@ def test_financial_empty_percentage_is_not_a_numeric_value():
 
 
 def test_generic_commitment_needs_authoritative_context():
-    from api.services.cablepkg.word_materials import bind
+    from api.services.tender_shared.word_materials import bind
     entry = dict(documentId="d", itemId="p", title="型式试验报告承诺函", hash="a" * 64, eligible=True)
     assert bind([dict(id="c", title="11.承诺函")], [entry])[0] == []
     bindings, _ = bind([dict(id="c", title="11.承诺函", context="供货前提供与所供产品型号一致的有效型式试验报告承诺函")], [entry])
@@ -244,7 +244,7 @@ def test_template_guarantee_column_cannot_copy_empty_response(tmp_path):
 
 
 def test_match_report_separates_written_word_from_missing_real_report():
-    from api.services.cablepkg.word_materials import reconcile_match
+    from api.services.tender_shared.word_materials import reconcile_match
     report = dict(matched=[], missingFiles=[dict(title="技术服务方案"), dict(title="产品检测报告")], createdItems=[])
     outcomes = [dict(bindingId="b", targetTitle="技术服务方案", mode="chapter", status="copied")]
     result = reconcile_match(report, outcomes, [dict(id="b", sourceTitle="技术服务方案")])
@@ -276,7 +276,7 @@ def test_numbering_in_imported_paragraph_style_gets_its_own_definition(tmp_path)
 
 
 def test_original_form_names_match_reference_and_cover_metadata_only():
-    from api.services.cablepkg.word_materials import bind
+    from api.services.tender_shared.word_materials import bind
     entries = [dict(documentId="cover", itemId="p", title="参数表与配置表封面填写规则", hash="a" * 64, eligible=True),
                dict(documentId="audit", itemId="a", title="财务信息审核结果凭证单说明", hash="b" * 64, eligible=True)]
     outline = [dict(id="parameters", title="2.技术特性参数表（格式）"),
@@ -301,7 +301,7 @@ def test_cover_mapping_does_not_write_tool_instructions_as_values():
 
 def test_duplicate_boxes_are_removed_only_for_completed_body_not_cover_or_proof():
     from docx.oxml import OxmlElement
-    from api.services.cablepkg.word_materials import prune_placeholder_boxes
+    from api.services.tender_shared.word_materials import prune_placeholder_boxes
     document = Document()
     for title in ['技术偏差表', '技术特性参数表', '企业名称变更证明']:
         paragraph = document.add_paragraph('对应 ' + title + '；所需材料：' + title)
@@ -330,7 +330,7 @@ def test_numeric_field_qualifier_is_not_treated_as_heading_number():
 
 
 def test_changed_target_identifier_cannot_silently_move_saved_binding():
-    from api.services.cablepkg.word_materials import bind
+    from api.services.tender_shared.word_materials import bind
     entry = dict(documentId='d', itemId='p', title='技术服务方案', hash='a'*64, eligible=True)
     saved,_=bind([dict(id='old-section',title='技术服务方案')],[entry])
     current,review=bind([dict(id='new-section',title='技术服务方案')],[entry],saved)
@@ -352,3 +352,26 @@ def test_cover_fields_inside_one_cell_preserve_split_run_labels():
     assert paragraph.runs[0].bold is True
     assert [field['field'] for field in filled] == ['项目编号']
     assert '分标名称' in pending
+
+
+def test_cover_reports_only_blank_fields_with_placeholder_sources():
+    source = Document()
+    fields = source.add_table(rows=3, cols=2)
+    for row, (key, value) in zip(
+        fields.rows,
+        [("字段", "填写内容"), ("分标编号", "〔待填写〕"), ("包名称", "〔按原表填写〕")],
+        strict=True,
+    ):
+        row.cells[0].text = key
+        row.cells[1].text = value
+    target = Document().add_table(rows=1, cols=1)
+    paragraph = target.cell(0, 0).paragraphs[0]
+    paragraph.add_run("分标").bold = True
+    paragraph.add_run("编号：　　包名称：人工录入　项目单位：　　")
+    original = paragraph._p.xml
+
+    filled, pending = fill_tables(source, [target], cover=True)
+
+    assert pending == ["分标编号"]
+    assert filled == []
+    assert paragraph._p.xml == original
